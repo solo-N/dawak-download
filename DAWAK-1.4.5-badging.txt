@@ -1,0 +1,2 @@
+package: name='com.pharmacy.pharmacy_manager' versionCode='13' versionName='1.4.5' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
