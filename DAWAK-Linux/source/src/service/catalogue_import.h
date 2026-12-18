@@ -1,0 +1,52 @@
+// Loading the medicine catalogue from the Android app's CSV export.
+//
+// The import is one transaction: either every valid row lands or nothing does.
+// Rows that cannot be understood are counted with the reason and their line
+// number in the log, and the load carries on - a single bad line should not
+// throw away twenty-five thousand good ones - but the count is reported, so a
+// load that quietly dropped a thousand rows cannot pass as a clean one.
+
+#ifndef DAWAK_SERVICE_CATALOGUE_IMPORT_H
+#define DAWAK_SERVICE_CATALOGUE_IMPORT_H
+
+#include <QSqlDatabase>
+#include <QString>
+#include <QStringList>
+
+namespace dawak::service {
+
+struct ImportStats
+{
+    int rowsRead = 0;
+    int imported = 0;
+    int rejected = 0;
+    int rejectedMissingId = 0;
+    int rejectedMissingName = 0;
+    int rejectedBadPrice = 0;
+    // A record the export marks inactive: still in the file, not on the shelf.
+    int rejectedInactive = 0;
+    int withBarcode = 0;
+    int unverifiedPrices = 0;
+    // A medicine the export carries without a price: it comes in with no price
+    // and never with a made-up one, so the shop can see "not recorded" instead
+    // of a zero it might sell at.
+    int withoutPrice = 0;
+    // What a preview counts and what a write counts, the same way: a row that is
+    // already in his catalogue is matched, not added again, and keeps the price
+    // he has, because the file's prices are a dated list and his shelf is the
+    // truth.
+    int newRows = 0;
+    int existingRows = 0;
+    int priceWouldChange = 0;
+    QStringList sampleRejections; // the first few, with line numbers
+    qint64 elapsedMs = 0;
+};
+
+// Reads the export and matches it on catalogue_id, so running it twice does not
+// double his catalogue. With write false nothing is written and the counts say
+// what a write would do.
+ImportStats importCatalogueCsv(const QString &path, QSqlDatabase &db, bool write = true);
+
+} // namespace dawak::service
+
+#endif // DAWAK_SERVICE_CATALOGUE_IMPORT_H

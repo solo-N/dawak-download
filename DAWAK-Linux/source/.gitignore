@@ -1,0 +1,11 @@
+build/
+build-*/
+dist/
+selftest/
+artifacts/
+*.user
+*.zip
+CMakeSettings.json
+.cache/
+dawak_gui.log
+dawak_data.log

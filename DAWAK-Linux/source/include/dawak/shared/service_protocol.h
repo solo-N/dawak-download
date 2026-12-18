@@ -1,0 +1,144 @@
+// The wire between dawak_gui and dawak_data.
+//
+// One newline-terminated JSON object each way, over a local socket: a named
+// pipe on Windows, a Unix domain socket on Linux. Qt does not authenticate a
+// local socket by itself on either platform, and the Windows peer-identity
+// checks have no Linux equivalent, so the service authenticates the client with
+// a token instead: a file in the data directory that only the account running
+// the service can read. The client must present its contents before the service
+// answers anything.
+//
+// This header is the whole protocol. It is deliberately small enough to read in
+// one sitting, and it holds no database code: dawak_gui includes this file and
+// still cannot reach the database.
+
+#ifndef DAWAK_SHARED_SERVICE_PROTOCOL_H
+#define DAWAK_SHARED_SERVICE_PROTOCOL_H
+
+#include <QByteArray>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QString>
+
+namespace dawak::shared {
+
+// The socket name is derived from the data directory, so two installations on
+// one machine cannot talk to each other's service and neither side has to be
+// told the name.
+inline QString socketNameFor(const QString &dataDir)
+{
+    const QString canonical = QFileInfo(dataDir).absoluteFilePath();
+    const QByteArray hash =
+        QCryptographicHash::hash(canonical.toUtf8(), QCryptographicHash::Sha1).toHex().left(16);
+    return QStringLiteral("dawak-") + QString::fromLatin1(hash);
+}
+
+inline QString tokenPathFor(const QString &dataDir)
+{
+    return QDir(dataDir).filePath(QStringLiteral("service.token"));
+}
+
+// Read the token the service published. A client that cannot read it is not
+// allowed to talk to the service, and says so instead of connecting anyway.
+inline bool readToken(const QString &dataDir, QString *token, QString *error)
+{
+    QFile file(tokenPathFor(dataDir));
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error)
+            *error = QStringLiteral("cannot read %1: %2").arg(file.fileName(), file.errorString());
+        return false;
+    }
+    const QString value = QString::fromUtf8(file.readAll()).trimmed();
+    if (value.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("%1 is empty").arg(file.fileName());
+        return false;
+    }
+    if (token)
+        *token = value;
+    return true;
+}
+
+
+// Arabic search normalisation. The catalogue stores names as printed and a
+// second, folded copy for searching: tashkeel and tatweel removed, alef
+// variants folded to bare alef, alef maqsura to ya, ta marbuta to ha, Arabic
+// and Persian digits to ASCII, spaces collapsed, Latin lowercased. Import and
+// query must fold the same way or a name that is in the catalogue will not be
+// found by the person typing it.
+inline QString normalizeSearchText(const QString &input)
+{
+    QString out;
+    out.reserve(input.size());
+    for (const QChar ch : input) {
+        ushort code = ch.unicode();
+        if ((code >= 0x0610 && code <= 0x061A) || code == 0x0640 || code == 0x0621)
+            continue; // tashkeel, tatweel, standalone hamza
+        if (code == 0x0623 || code == 0x0625 || code == 0x0622)
+            code = 0x0627; // أ إ آ -> ا
+        else if (code == 0x0649)
+            code = 0x064A; // ى -> ي
+        else if (code == 0x0629)
+            code = 0x0647; // ة -> ه
+        else if (code >= 0x0660 && code <= 0x0669)
+            code = static_cast<ushort>(0x0030 + (code - 0x0660));
+        else if (code >= 0x06F0 && code <= 0x06F9)
+            code = static_cast<ushort>(0x0030 + (code - 0x06F0));
+
+        const QChar folded(code);
+        if (folded.isSpace()) {
+            if (!out.isEmpty() && !out.endsWith(QLatin1Char(' ')))
+                out.append(QLatin1Char(' '));
+            continue;
+        }
+        out.append(folded.toLower());
+    }
+    return out.trimmed();
+}
+
+inline QByteArray makeRequest(const QString &token, const QString &command,
+                              const QJsonObject &extra = QJsonObject())
+{
+    QJsonObject request = extra;
+    request.insert(QStringLiteral("token"), token);
+    request.insert(QStringLiteral("command"), command);
+    QByteArray line = QJsonDocument(request).toJson(QJsonDocument::Compact);
+    line.append('\n');
+    return line;
+}
+
+// A reply is one line. Anything else - no newline, not an object, no status -
+// is an error, not an empty success.
+inline bool parseReply(const QByteArray &buffer, QJsonObject *reply, QString *error)
+{
+    const int end = buffer.indexOf('\n');
+    if (end < 0) {
+        if (error)
+            *error = QStringLiteral("no complete reply line");
+        return false;
+    }
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(buffer.left(end), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (error)
+            *error = QStringLiteral("reply is not a JSON object: %1").arg(parseError.errorString());
+        return false;
+    }
+    const QJsonObject object = doc.object();
+    if (!object.contains(QStringLiteral("status"))) {
+        if (error)
+            *error = QStringLiteral("reply has no status");
+        return false;
+    }
+    if (reply)
+        *reply = object;
+    return true;
+}
+
+} // namespace dawak::shared
+
+#endif // DAWAK_SHARED_SERVICE_PROTOCOL_H

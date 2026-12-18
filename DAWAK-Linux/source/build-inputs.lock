@@ -1,0 +1,88 @@
+{
+  "lock_version": 1,
+  "project": "dawak-desktop",
+  "created": "2026-12-16",
+  "what_this_is": "Every input the build is allowed to use, by immutable identity. The build refuses to run when the lock and the actual inputs disagree. Recorded per TECHNOLOGY_AND_LICENSE_DECISIONS.md 8.2; nothing here is asserted, each entry was fetched and hashed when it was written.",
+  "qt": {
+    "line": "Qt 5.15 LTS, LGPL",
+    "tag": "v5.15.3-lts-lgpl",
+    "modules": [
+      "Core",
+      "Gui",
+      "Widgets",
+      "Sql",
+      "Network",
+      "PrintSupport",
+      "Svg"
+    ],
+    "sources": [
+      {
+        "module": "qtbase",
+        "repository": "https://github.com/qt/qtbase",
+        "tag_object": "c95f96550fc74b00bb0d3a82e7cb6b0e20bc76ac",
+        "commit": "c8989ca20fa5798f7853f07df6e150cc407c64a4",
+        "url": "https://codeload.github.com/qt/qtbase/tar.gz/c8989ca20fa5798f7853f07df6e150cc407c64a4",
+        "sha256": "712cd76e0a622316afc2c77cbbdce1ed9d34d90cb4f2c11fc969438ff11a968a",
+        "bytes": 67974993,
+        "provides": [
+          "Core",
+          "Gui",
+          "Widgets",
+          "Sql",
+          "Network",
+          "PrintSupport"
+        ]
+      },
+      {
+        "module": "qtsvg",
+        "repository": "https://github.com/qt/qtsvg",
+        "tag_object": "da19a7140dfd23a42792274ca4f497f20ffd29f4",
+        "commit": "b4dfef869ab1ff25c8b511d52371d8b7a18d6902",
+        "url": "https://codeload.github.com/qt/qtsvg/tar.gz/b4dfef869ab1ff25c8b511d52371d8b7a18d6902",
+        "sha256": "78899f9debeb6484238cea5bf1b1eb2563c40c45549ab45cc27fade876416bf9",
+        "bytes": 2778061,
+        "provides": [
+          "Svg"
+        ]
+      }
+    ]
+  },
+  "patches": {
+    "manifest": [],
+    "manifest_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "note": "Empty by decision: the first build is the unpatched tag. Every later patch is pinned by commit and its upstream review link, and this hash changes with it."
+  },
+  "toolchain": {
+    "compiler": "MSVC",
+    "toolset": "v142",
+    "msvc_version": "14.29.30133",
+    "generator": "Visual Studio 17 2022",
+    "cmake_minimum": "3.16",
+    "note": "v142 is the MSVC 2019 toolset, which is what Qt 5.15.3 was released against. The CI job fails when the runner's toolset does not match this entry."
+  },
+  "build_image": {
+    "label": "windows-2022",
+    "version": "",
+    "observed_versions": [
+      "20261207.389.1",
+      "20261213.394.1"
+    ],
+    "note": "Not pinned, deliberately. GitHub's hosted windows-2022 pool served two different image versions on 2026-12-16 within twenty minutes (both listed above), so pinning one makes the build flaky rather than reproducible: a run on the other image fails the check for a reason nobody chose. The durable answer is the archived image the architecture asks for in TECHNOLOGY_AND_LICENSE_DECISIONS 8.4. Until that exists this field stays empty, the verifier prints the version it sees, and no document may claim the image is pinned."
+  },
+  "configurations": [
+    {
+      "id": "x64",
+      "architecture": "x64",
+      "cmake_platform": "x64",
+      "built": true
+    },
+    {
+      "id": "x86",
+      "architecture": "x86",
+      "cmake_platform": "Win32",
+      "built": false,
+      "note": "Recorded now, built when Stage 3.1 needs both architectures. Nothing here may claim an x86 binary until one exists."
+    }
+  ],
+  "interim_note": "The CI job today links prebuilt Qt 5.15.2 binaries, because the source build of the baseline above is Stage 3.1 work. This lock names the baseline the product will be built from, not the binaries the smoke test currently links; README.md says the same in one line."
+}
