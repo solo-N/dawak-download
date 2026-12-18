@@ -9,3 +9,4 @@ CMakeSettings.json
 .cache/
 dawak_gui.log
 dawak_data.log
+service.token

@@ -47,6 +47,9 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMessageBox>
+#include <QLibraryInfo>
+#include <QTranslator>
+#include <QHash>
 #include <QMouseEvent>
 #include <QLabel>
 #include <QListWidget>
@@ -60,6 +63,7 @@
 #include <QPainter>
 #include <QPdfWriter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QPixmap>
 #include <QProcess>
 #include <QPushButton>
@@ -83,6 +87,9 @@
 #include <QToolButton>
 #include <QElapsedTimer>
 #include <QFileDialog>
+#include <QFileSystemModel>
+#include <QIdentityProxyModel>
+#include <QTreeView>
 #include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -2008,6 +2015,19 @@ QString ltrIsolate(const QString &text)
     return QChar(0x202A) + text + QChar(0x202C);
 }
 
+// The gap between what the drawer should hold and what was counted, with its
+// sign and isolated left to right: the shop has to see at a glance whether the
+// drawer was short or over, and inside an Arabic sentence a bare "-5.00" can
+// lose its sign to the text direction and read as five pounds.
+QString signedMoneyText(int piasters)
+{
+    if (piasters > 0)
+        return ltrIsolate(QStringLiteral("+") + moneyText(piasters));
+    if (piasters < 0)
+        return ltrIsolate(moneyText(piasters));
+    return moneyText(0);
+}
+
 // A name that carries a strength is read as a number first. Inside an Arabic
 // paragraph the bidi algorithm moves a run of Latin or digits that sits next to
 // a slash, a hyphen or a space to the wrong end of the name: "5-FLUOROURACIL
@@ -2025,29 +2045,182 @@ QString dateText(const QString &iso)
     return QString(QChar(0x2066)) + iso + QString(QChar(0x2069));
 }
 
+// The dialog the program uses to choose a file or a folder.
+//
+// Qt draws that dialog's own list, and the date column in it is formatted by
+// Qt's locale. In an Arabic window it printed "Dec 18 30:24", English month and
+// Latin digits in an order the shop does not read. Setting the application
+// locale to Arabic fixes the month and turns every figure in the program into an
+// Arabic-Indic one, which is not what he wants: the figures stay Latin, always.
+//
+// So the dialog keeps the Latin-digit locale and this program draws the date
+// column itself, through the language the window is in: a time for a file
+// changed today, a date for anything older, and the column's own heading in the
+// same language. Everything else in the dialog is Qt's, as before.
+class ProgramDateColumn : public QStyledItemDelegate
+{
+public:
+    ProgramDateColumn(QWidget *dialog, QObject *parent)
+        : QStyledItemDelegate(parent), m_dialog(dialog)
+    {
+    }
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option,
+               const QModelIndex &index) const override
+    {
+        if (index.column() != kDateColumn) {
+            QStyledItemDelegate::paint(painter, option, index);
+            return;
+        }
+        const QString when = dateFor(index);
+        if (when.isEmpty()) {
+            QStyledItemDelegate::paint(painter, option, index);
+            return;
+        }
+        // The cell is drawn by the style the rest of the list uses, with this
+        // program's own text in place of Qt's: the row keeps its selection
+        // colour, its focus and its elided width, and only the date changes.
+        QStyleOptionViewItem cell(option);
+        initStyleOption(&cell, index);
+        cell.text = when;
+        QStyle *style = cell.widget ? cell.widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &cell, painter, cell.widget);
+    }
+
+private:
+    // Qt's list has no column of its own for the path, so the name in the first
+    // column and the folder the dialog is showing make it. A name that cannot be
+    // placed falls back to Qt's own text rather than to an empty cell.
+    QString dateFor(const QModelIndex &index) const
+    {
+        const QModelIndex nameIndex = index.sibling(index.row(), 0);
+        if (!nameIndex.isValid())
+            return QString();
+        const QString name = nameIndex.data(Qt::DisplayRole).toString();
+        if (name.isEmpty())
+            return QString();
+        const auto *dialog = qobject_cast<const QFileDialog *>(m_dialog);
+        if (!dialog)
+            return QString();
+        const QFileInfo info(QDir(dialog->directory().absolutePath()), name);
+        if (!info.exists())
+            return QString();
+        const QDateTime when = info.lastModified();
+        if (!when.isValid())
+            return QString();
+        return when.date() == QDate::currentDate()
+                   ? when.toString(QStringLiteral("HH:mm"))
+                   : dateText(when.date().toString(Qt::ISODate));
+    }
+
+    static const int kDateColumn = 3;
+    QWidget *m_dialog = nullptr;
+};
+
+// Puts the date column above into the dialog's list. The list keeps the model
+// Qt gave it - sorting, filtering and the folder it shows are untouched - and
+// only the drawing of that one column changes.
+void drawProgramDateColumn(QFileDialog *dialog)
+{
+    if (!dialog)
+        return;
+    QTreeView *view = dialog->findChild<QTreeView *>();
+    if (!view || !view->model())
+        return;
+    view->setItemDelegateForColumn(3, new ProgramDateColumn(dialog, view));
+}
+
+// One file, chosen the way every other dialog in the program is drawn.
+QString chooseFileToOpen(QWidget *parent, const QString &title, const QString &filter)
+{
+    QFileDialog dialog(parent, title, QString(), filter);
+    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
+    dialog.setAcceptMode(QFileDialog::AcceptOpen);
+    dialog.setFileMode(QFileDialog::ExistingFile);
+    drawProgramDateColumn(&dialog);
+    if (dialog.exec() != QDialog::Accepted)
+        return QString();
+    const QStringList chosen = dialog.selectedFiles();
+    return chosen.isEmpty() ? QString() : chosen.first();
+}
+
+// One folder, chosen the same way.
+QString chooseFolder(QWidget *parent, const QString &title)
+{
+    QFileDialog dialog(parent, title);
+    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
+    dialog.setOption(QFileDialog::ShowDirsOnly, true);
+    dialog.setAcceptMode(QFileDialog::AcceptOpen);
+    dialog.setFileMode(QFileDialog::Directory);
+    drawProgramDateColumn(&dialog);
+    if (dialog.exec() != QDialog::Accepted)
+        return QString();
+    const QStringList chosen = dialog.selectedFiles();
+    return chosen.isEmpty() ? QString() : chosen.first();
+}
+
 QString isolateRuns(const QString &text)
 {
+    // A run is a stretch of one left-to-right island: Latin letters, the digits
+    // and punctuation that belong with them, and the spaces inside the same
+    // name. Two rules keep a name readable in a right-to-left line:
+    //
+    // - A space inside such a name stays in the same island. Neighbouring
+    //   islands are ordered from the right in a right-to-left line, so
+    //   "5 FU 250MG" split at its spaces came out with the 5 and the 250 at the
+    //   far ends and the words between them reversed.
+    // - Only a run that carries a Latin letter is isolated at all. A bare
+    //   number already keeps its own order in Arabic text, and isolating it
+    //   moved it away from the word it belongs to: the Arabic name "2م ..."
+    //   drew its 2 at the far left of the line, which reads as another name.
+    auto isRunChar = [](const QChar &ch) {
+        return ch.isDigit() || (ch.isLetter() && ch.unicode() < 0x0590)
+               || ch == QLatin1Char('.') || ch == QLatin1Char('/')
+               || ch == QLatin1Char('-') || ch == QLatin1Char('+')
+               || ch == QLatin1Char('%') || ch == QLatin1Char('(')
+               || ch == QLatin1Char(')') || ch == QLatin1Char('[')
+               || ch == QLatin1Char(']');
+    };
     QString out;
     out.reserve(text.size() + 8);
+    QString run;
     bool inRun = false;
-    for (const QChar ch : text) {
-        const bool runChar = ch.isDigit() || (ch.isLetter() && ch.unicode() < 0x0590)
-                             || ch == QLatin1Char('.') || ch == QLatin1Char('/')
-                             || ch == QLatin1Char('-') || ch == QLatin1Char('+')
-                             || ch == QLatin1Char('%') || ch == QLatin1Char('(')
-                             || ch == QLatin1Char(')') || ch == QLatin1Char('[')
-                             || ch == QLatin1Char(']');
-        if (runChar && !inRun) {
-            out += QChar(0x202A); // left-to-right embedding
-            inRun = true;
-        } else if (!runChar && inRun) {
-            out += QChar(0x202C); // pop the embedding
-            inRun = false;
+    auto flush = [&out, &run, &inRun]() {
+        if (!inRun)
+            return;
+        bool hasLatin = false;
+        for (const QChar ch : run) {
+            if (ch.isLetter() && ch.unicode() < 0x0590) {
+                hasLatin = true;
+                break;
+            }
         }
-        out += ch;
+        if (hasLatin)
+            out += QChar(0x202A) + run + QChar(0x202C);
+        else
+            out += run;
+        run.clear();
+        inRun = false;
+    };
+    for (int index = 0; index < text.size(); ++index) {
+        const QChar ch = text.at(index);
+        bool runChar = isRunChar(ch);
+        if (!runChar && ch == QLatin1Char(' ') && inRun) {
+            int next = index;
+            while (next < text.size() && text.at(next) == QLatin1Char(' '))
+                ++next;
+            if (next < text.size() && isRunChar(text.at(next)))
+                runChar = true;
+        }
+        if (runChar) {
+            inRun = true;
+            run += ch;
+        } else {
+            flush();
+            out += ch;
+        }
     }
-    if (inRun)
-        out += QChar(0x202C);
+    flush();
     return out;
 }
 
@@ -3721,6 +3894,182 @@ QPixmap navIcon(int kind, const QColor &colour)
     return pixmap;
 }
 
+// The System card's Service row and the red strip above the pages are one fact.
+// The strip is what the shop sees when the data process stops answering, and a
+// card still saying "connected" beside it is the program contradicting itself.
+// The card registers its label here and the strip's watcher sets it.
+QPointer<QLabel> g_serviceStateLabel;
+
+void setServiceState(bool connected)
+{
+    if (g_serviceStateLabel)
+        g_serviceStateLabel->setText(connected ? S("متصلة", "connected")
+                                               : S("غير متصلة", "not connected"));
+}
+
+// The two figures the Overview carries under its cards: a bar for each of the
+// last days, and a bar for each of the medicines that moved the most. Painted
+// rather than assembled from widgets: a bar is a bar, not a stack of frames
+// that each cost a layout pass on a page that already carries plenty.
+class ChartCard : public QWidget
+{
+public:
+    enum Kind { Days, Best };
+
+    ChartCard(Kind kind, const QString &title, QWidget *parent = nullptr)
+        : QWidget(parent), m_kind(kind), m_title(title)
+    {
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setFixedHeight(176);
+    }
+
+    void setDays(const QVector<QPair<QString, int>> &days)
+    {
+        m_days = days;
+        m_hasData = !days.isEmpty();
+        m_unavailable = false;
+        update();
+    }
+
+    void setBest(const QVector<QPair<QString, int>> &items)
+    {
+        m_best = items;
+        m_hasData = !items.isEmpty();
+        m_unavailable = false;
+        update();
+    }
+
+    // Nothing to draw and nothing wrong: no sale yet, or the service is not
+    // answering. The two are said differently, because they mean different
+    // things to the person reading the page.
+    void setEmpty(bool unavailable)
+    {
+        m_hasData = false;
+        m_unavailable = unavailable;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setPen(QPen(kHair, 1));
+        painter.setBrush(kCard);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
+
+        const bool rtl = g_lang == Lang::Arabic;
+        // The paragraph direction belongs to the page, not to the first
+        // character of each name: without this a name that begins with a digit
+        // is laid out left-to-right and the digit jumps to the wrong end of it.
+        painter.setLayoutDirection(rtl ? Qt::RightToLeft : Qt::LeftToRight);
+        const QRectF inner = QRectF(rect()).adjusted(16, 12, -16, -12);
+        painter.setPen(kInkDeep);
+        painter.setFont(face(14, QFont::DemiBold, true));
+        painter.drawText(QRectF(inner.left(), inner.top(), inner.width(), 22),
+                         (rtl ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter, m_title);
+
+        QRectF body = inner;
+        body.setTop(inner.top() + 28);
+        painter.setFont(face(11));
+        if (!m_hasData) {
+            painter.setPen(kMutedText);
+            painter.drawText(body, Qt::AlignCenter,
+                             m_unavailable
+                                 ? S("الخدمة غير متصلة", "the service is not connected")
+                                 : S("لا توجد مبيعات بعد", "No sales yet"));
+            return;
+        }
+        if (m_kind == Days)
+            paintDays(painter, body, rtl);
+        else
+            paintBest(painter, body, rtl);
+    }
+
+private:
+    void paintDays(QPainter &painter, const QRectF &body, bool rtl)
+    {
+        int peak = 0;
+        for (const QPair<QString, int> &day : m_days)
+            peak = qMax(peak, day.second);
+        const int count = m_days.size();
+        const qreal valueHeight = 15;
+        const qreal labelHeight = 16;
+        const QRectF plot(body.left(), body.top() + valueHeight, body.width(),
+                          body.height() - valueHeight - labelHeight - 4);
+        painter.setPen(QPen(kHair, 1));
+        painter.drawLine(QPointF(plot.left(), plot.bottom()), QPointF(plot.right(), plot.bottom()));
+        const qreal slot = plot.width() / qMax(1, count);
+        const qreal barWidth = qMin<qreal>(30, slot * 0.5);
+        const QDate today = QDate::currentDate();
+        for (int i = 0; i < count; ++i) {
+            const QPair<QString, int> &day = m_days.at(i);
+            const QDate date = QDate::fromString(day.first, Qt::ISODate);
+            const qreal centre = rtl ? plot.right() - slot * (i + 0.5) : plot.left() + slot * (i + 0.5);
+            // A day with nothing on it still gets a bar: a hairline on the
+            // baseline, so the week reads as seven days and not five.
+            const qreal height = peak > 0 ? plot.height() * (qreal(day.second) / qreal(peak)) : 0;
+            const QRectF bar(centre - barWidth / 2, plot.bottom() - qMax<qreal>(height, 2),
+                             barWidth, qMax<qreal>(height, 2));
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(date == today ? kLime : kTeal);
+            QPainterPath path;
+            path.addRoundedRect(bar, 6, 6);
+            painter.drawPath(path);
+            painter.setFont(face(10));
+            painter.setPen(kMutedText);
+            if (day.second > 0)
+                painter.drawText(QRectF(centre - slot / 2, bar.top() - valueHeight, slot, valueHeight),
+                                 Qt::AlignCenter,
+                                 dawak::shared::groupedNumber(day.second / 100));
+            painter.drawText(QRectF(centre - slot / 2, plot.bottom() + 2, slot, labelHeight),
+                             Qt::AlignCenter, QString::number(date.day()));
+        }
+    }
+
+    void paintBest(QPainter &painter, const QRectF &body, bool rtl)
+    {
+        int peak = 0;
+        for (const QPair<QString, int> &item : m_best)
+            peak = qMax(peak, item.second);
+        const int count = m_best.size();
+        const qreal rowHeight = body.height() / qMax(1, count);
+        for (int i = 0; i < count; ++i) {
+            const QPair<QString, int> &item = m_best.at(i);
+            const qreal top = body.top() + rowHeight * i;
+            painter.setFont(face(11));
+            painter.setPen(kInkDeep);
+            const QString name =
+                painter.fontMetrics().elidedText(item.first, Qt::ElideRight,
+                                                 int(body.width() - 48));
+            painter.drawText(QRectF(body.left(), top, body.width(), 15),
+                             (rtl ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter, name);
+            painter.setPen(kMutedText);
+            painter.drawText(QRectF(body.left(), top, body.width(), 15),
+                             (rtl ? Qt::AlignLeft : Qt::AlignRight) | Qt::AlignVCenter,
+                             dawak::shared::groupedNumber(item.second));
+            const QRectF track(body.left(), top + 17, body.width(), 7);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(kHair);
+            painter.drawRoundedRect(track, 3.5, 3.5);
+            const qreal width = peak > 0 ? track.width() * (qreal(item.second) / qreal(peak)) : 0;
+            QRectF fill = track;
+            fill.setWidth(qMax<qreal>(width, 7));
+            if (rtl)
+                fill.moveRight(track.right());
+            painter.setBrush(kTeal);
+            painter.drawRoundedRect(fill, 3.5, 3.5);
+        }
+    }
+
+    Kind m_kind;
+    QString m_title;
+    QVector<QPair<QString, int>> m_days;
+    QVector<QPair<QString, int>> m_best;
+    bool m_hasData = false;
+    bool m_unavailable = false;
+};
+
 } // namespace preview
 
 QWidget *buildDashboardPreview(const QString &dataDir, const Handshake &handshake)
@@ -3879,15 +4228,18 @@ QWidget *buildDashboardPreview(const QString &dataDir, const Handshake &handshak
     auto *systemGrid = new QGridLayout;
     systemGrid->setHorizontalSpacing(10);
     systemGrid->setVerticalSpacing(2);
-    auto systemRow = [&](int row, const QString &name, const QString &value) {
+    auto systemRow = [&](int row, const QString &name, const QString &value) -> QLabel * {
         systemGrid->addWidget(text(name, face(11), kMutedText), row, 0);
-        systemGrid->addWidget(text(value, face(11, QFont::Medium, false, true), kInkDeep), row, 1);
+        auto *valueLabel = text(value, face(11, QFont::Medium, false, true), kInkDeep);
+        systemGrid->addWidget(valueLabel, row, 1);
+        return valueLabel;
     };
     systemRow(0, S("الإصدار", "Version"),
               QString::fromStdString(dawak::domain::version_string()));
     systemRow(1, S("Qt", "Qt"), QString::fromLatin1(qVersion()));
-    systemRow(2, S("الخدمة", "Service"),
-              handshake.ok ? S("متصلة", "connected") : S("غير متصلة", "not connected"));
+    g_serviceStateLabel = systemRow(2, S("الخدمة", "Service"),
+                                    handshake.ok ? S("متصلة", "connected")
+                                                 : S("غير متصلة", "not connected"));
     systemCard.second->addLayout(systemGrid);
     systemCard.second->addStretch(1);
     rail->addWidget(systemCard.first, 1);
@@ -3903,30 +4255,39 @@ QWidget *buildDashboardPreview(const QString &dataDir, const Handshake &handshak
     auto *owedGrid = new QGridLayout;
     owedGrid->setHorizontalSpacing(10);
     owedGrid->setVerticalSpacing(2);
-    auto owedRow = [&](int row, const QString &name, const QString &value) {
+    auto owedRow = [&](int row, const QString &name, const QString &value) -> QLabel * {
         owedGrid->addWidget(text(name, face(11), kMutedText), row, 0);
-        owedGrid->addWidget(text(value, face(11, QFont::Medium, false, true), kInkDeep), row, 1);
+        auto *valueLabel = text(value, face(11, QFont::Medium, false, true), kInkDeep);
+        owedGrid->addWidget(valueLabel, row, 1);
+        return valueLabel;
     };
-    owedRow(0, S("للموردين", "to suppliers"), S("غير مسجّل", "not recorded"));
-    owedRow(1, S("على العملاء", "by customers"), S("لا شيء", "nothing"));
+    QLabel *supplierOwedValue = owedRow(0, S("للموردين", "to suppliers"), QStringLiteral("—"));
+    QLabel *customerOwedValue = owedRow(1, S("على العملاء", "by customers"), QStringLiteral("—"));
     owedCard.second->addLayout(owedGrid);
-    auto *owedNote = text(
-        S("لا يسجّل البرنامج أي دفعة لمورد، فلا يمكن قول المستحق له. وكل بيع مسجّل مدفوعًا بالكامل.",
-          "No payment to a supplier is recorded, so what is owed to one cannot be said. Every "
-          "sale is recorded paid in full."),
-        face(10), kMutedText);
+    auto *owedNote = text(QString(), face(10), kMutedText);
     owedNote->setWordWrap(true);
     owedCard.second->addWidget(owedNote, 0);
     owedCard.second->addStretch(1);
     rail->addWidget(owedCard.first, 1);
     mainLayout->addLayout(rail, 0);
+    // The two figures under the cards: the week day by day, and what sold most.
+    // Both read the same service answer, so they cannot disagree about which
+    // days they cover.
+    auto *charts = new QHBoxLayout;
+    charts->setSpacing(14);
+    auto *daysCard = new ChartCard(ChartCard::Days, S("المبيعات بالأيام", "Sales by day"));
+    auto *bestCard = new ChartCard(ChartCard::Best, S("الأكثر بيعًا", "Best sellers"));
+    charts->addWidget(daysCard, 1);
+    charts->addWidget(bestCard, 1);
+    mainLayout->addLayout(charts, 0);
     // Whatever height is left over is canvas, not card.
     mainLayout->addStretch(1);
 
     // --- what the page shows, read from the service -------------------------
     auto refresh = [dataDir, handshake, salesValue, salesNote, productsValue, productsNote,
                     customersValue, customersNote, rowsLayout, rowsArea, trackedValue,
-                    untrackedValue, alertsColumn]() {
+                    untrackedValue, alertsColumn, daysCard, bestCard, supplierOwedValue,
+                    customerOwedValue, owedNote]() {
         while (QLayoutItem *item = rowsLayout->takeAt(0)) {
             if (item->widget())
                 item->widget()->deleteLater();
@@ -3967,6 +4328,50 @@ QWidget *buildDashboardPreview(const QString &dataDir, const Handshake &handshak
                 customersNote->setText(recorded == 0 ? S("لا يوجد عميل مسجل", "no customer recorded")
                                                      : S("في سجل العملاء", "in the customer book"));
             }
+        }
+
+        {
+            QJsonObject supplierReply;
+            QJsonObject creditReply;
+            QString supplierError;
+            QString creditError;
+            const bool suppliersOk =
+                handshake.ok
+                && serviceCall(dataDir, QStringLiteral("supplier_balances"), QJsonObject(),
+                               &supplierReply, &supplierError);
+            const bool creditOk =
+                handshake.ok
+                && serviceCall(dataDir, QStringLiteral("customer_credit_list"), QJsonObject(),
+                               &creditReply, &creditError);
+            const int supplierCount =
+                suppliersOk ? supplierReply.value(QStringLiteral("suppliers")).toArray().size() : 0;
+            const int customerCount =
+                creditOk ? creditReply.value(QStringLiteral("customers")).toArray().size() : 0;
+            supplierOwedValue->setText(
+                suppliersOk ? (supplierCount == 0
+                                   ? S("لا شيء", "nothing")
+                                   : moneyText(supplierReply.value(QStringLiteral("total_piasters"))
+                                                   .toInt())
+                                         + currencyWord())
+                            : QStringLiteral("—"));
+            customerOwedValue->setText(
+                creditOk ? (customerCount == 0
+                                ? S("لا شيء", "nothing")
+                                : moneyText(creditReply.value(QStringLiteral("total_piasters"))
+                                                .toInt())
+                                      + currencyWord())
+                         : QStringLiteral("—"));
+            if (!suppliersOk || !creditOk)
+                owedNote->setText(S("لم تُقرأ إحدى الدفاتر، فالمجموع ناقص.",
+                                    "One of the books could not be read, so the total is incomplete."));
+            else if (supplierCount == 0 && customerCount == 0)
+                owedNote->setText(S("لا شيء مستحق لأي مورد ولا على أي عميل.",
+                                    "Nothing is owed to a supplier or by a customer."));
+            else
+                owedNote->setText(
+                    S("مجموع الأرصدة المفتوحة: ما على الموردين بعد المرتجعات والدفعات، وما تبقّى على العملاء.",
+                      "The total of the open balances: what is owed to suppliers after returns "
+                      "and payments, and what is left on customer accounts."));
         }
 
         QJsonObject stockReply;
@@ -4013,6 +4418,38 @@ QWidget *buildDashboardPreview(const QString &dataDir, const Handshake &handshak
                                      face(12), kMutedText);
             offlineLine->setWordWrap(true);
             alertsColumn->addWidget(offlineLine, 0);
+        }
+
+        {
+            QJsonObject chartReply;
+            QString chartError;
+            if (!handshake.ok
+                || !serviceCall(dataDir, QStringLiteral("overview_charts"), QJsonObject(),
+                                &chartReply, &chartError)) {
+                daysCard->setEmpty(true);
+                bestCard->setEmpty(true);
+            } else {
+                QVector<QPair<QString, int>> days;
+                for (const QJsonValue &value : chartReply.value(QStringLiteral("days")).toArray()) {
+                    const QJsonObject point = value.toObject();
+                    days.append(qMakePair(point.value(QStringLiteral("day")).toString(),
+                                          point.value(QStringLiteral("total_piasters")).toInt()));
+                }
+                daysCard->setDays(days);
+                QVector<QPair<QString, int>> best;
+                for (const QJsonValue &value : chartReply.value(QStringLiteral("best")).toArray()) {
+                    const QJsonObject item = value.toObject();
+                    // The row is named in the window's language, and falls back
+                    // to the other name rather than to an empty bar.
+                    QString name = english ? item.value(QStringLiteral("name_en")).toString()
+                                           : item.value(QStringLiteral("name_ar")).toString();
+                    if (name.isEmpty())
+                        name = english ? item.value(QStringLiteral("name_ar")).toString()
+                                       : item.value(QStringLiteral("name_en")).toString();
+                    best.append(qMakePair(name, item.value(QStringLiteral("quantity")).toInt()));
+                }
+                bestCard->setBest(best);
+            }
         }
 
         SaleSummary summary;
@@ -4109,8 +4546,12 @@ QWidget *buildDashboardPreview(const QString &dataDir, const Handshake &handshak
             ++rowsShown;
         }
         rowsLayout->addStretch(1);
-        // Ten rows is what the page has room for; an eleventh is a scroll.
-        rowsArea->setFixedHeight(qMin(rowsShown, 10) * 30);
+        // Three whole rows is what the page has room for now that the two charts
+        // sit under the cards: ten rows pushed them off the bottom of a
+        // 768-tall screen, and a figure nobody can see is not on the page. Three
+        // and not four, because four left a sliver of the next row under the
+        // card's edge that read as a list that had been cut.
+        rowsArea->setFixedHeight(qMin(rowsShown, 3) * 30);
     };
     refresh();
     g_refreshDashboard = refresh;
@@ -5135,6 +5576,155 @@ private:
     QLineEdit *m_field = nullptr;
 };
 
+// --- Price labels ---------------------------------------------------------
+//
+// A shelf label is read at arm's length by a customer and scanned by a till, so
+// it carries the medicine's name, its price and its barcode. The barcode is
+// drawn from the number the catalogue already holds, as EAN-13 bars when the
+// number is a full EAN-13 and as plain digits when it is not: bars that decode
+// to a different number would be worse than no bars at all.
+
+// The 95 modules of an EAN-13 barcode, as a string of 0 (space) and 1 (bar).
+// An empty string means the number cannot be drawn as EAN-13.
+QString ean13Modules(const QString &digits)
+{
+    static const char *leftOdd[] = {"0001101", "0011001", "0010011", "0111101", "0100011",
+                                    "0110001", "0101111", "0111011", "0110111", "0001011"};
+    static const char *leftEven[] = {"0100111", "0110011", "0011011", "0100001", "0011101",
+                                     "0111001", "0000101", "0010001", "0001001", "0010111"};
+    static const char *right[] = {"1110010", "1100110", "1101100", "1000010", "1011100",
+                                  "1001110", "1010000", "1000100", "1001000", "1110100"};
+    static const char *parity[] = {"LLLLLL", "LLGLGG", "LLGGLG", "LLGGGL", "LGLLGG",
+                                   "LGGLLG", "LGGGLL", "LGLGLG", "LGLGGL", "LGGLGL"};
+    QString clean;
+    for (const QChar c : digits) {
+        if (c.isDigit())
+            clean.append(c);
+    }
+    if (clean.size() != 13)
+        return QString();
+    // The thirteenth digit is the check digit, and it has to be the right one
+    // for the other twelve or the label prints a barcode no till will read.
+    int sum = 0;
+    for (int i = 0; i < 12; ++i) {
+        const int digit = clean.at(i).digitValue();
+        sum += (i % 2 == 0) ? digit : digit * 3;
+    }
+    const int check = (10 - (sum % 10)) % 10;
+    if (check != clean.at(12).digitValue())
+        return QString();
+    const QString first = clean.left(1);
+    const int firstDigit = first.toInt();
+    QString modules = QStringLiteral("101");
+    for (int i = 1; i <= 6; ++i) {
+        const int digit = clean.at(i).digitValue();
+        const bool even = parity[firstDigit][i - 1] == QLatin1Char('G');
+        modules += QString::fromLatin1(even ? leftEven[digit] : leftOdd[digit]);
+    }
+    modules += QStringLiteral("01010");
+    for (int i = 7; i <= 12; ++i)
+        modules += QString::fromLatin1(right[clean.at(i).digitValue()]);
+    modules += QStringLiteral("101");
+    return modules;
+}
+
+// One sheet of labels, A4, three across and eight down: 24 to a page, which is
+// what a sheet of Avery labels a pharmacy buys holds. Each label is the same
+// medicine, because the shop prints labels for what it has just put on the
+// shelf.
+bool writeLabelSheet(const QString &path, const QString &nameAr, const QString &nameEn,
+                     const QString &priceText, const QString &barcode, int copies,
+                     const QFont &baseFont, QString *error)
+{
+    const int dpi = 300;
+    const double labelWidthMm = 63.5;
+    const double labelHeightMm = 33.9;
+    const int columns = 3;
+    const int rows = 8;
+    const int perPage = columns * rows;
+    if (copies < 1)
+        copies = 1;
+    const int pages = (copies + perPage - 1) / perPage;
+
+    QPdfWriter writer(path);
+    writer.setPageSize(QPageSize(QPageSize::A4));
+    writer.setResolution(dpi);
+    writer.setPageMargins(QMarginsF(4.0, 12.0, 4.0, 12.0), QPageLayout::Millimeter);
+    QPainter painter(&writer);
+    if (!painter.isActive()) {
+        *error = QStringLiteral("the PDF could not be started");
+        return false;
+    }
+    const int pageWidth = writer.width();
+    const int pageHeight = writer.height();
+    const double mm = dpi / 25.4;
+    const int labelW = int(labelWidthMm * mm);
+    const int labelH = int(labelHeightMm * mm);
+    const QString modules = ean13Modules(barcode);
+
+    QFont nameFont = baseFont;
+    nameFont.setPixelSize(int(3.4 * mm));
+    QFont priceFont = baseFont;
+    priceFont.setPixelSize(int(5.2 * mm));
+    priceFont.setBold(true);
+    QFont digitFont = baseFont;
+    digitFont.setPixelSize(int(2.6 * mm));
+
+    int drawn = 0;
+    for (int page = 0; page < pages; ++page) {
+        if (page > 0)
+            writer.newPage();
+        for (int index = 0; index < perPage && drawn < copies; ++index, ++drawn) {
+            const int column = index % columns;
+            const int row = index / columns;
+            const int x = column * labelW + (pageWidth - columns * labelW) / 2;
+            const int y = row * labelH;
+            const QRect box(x + 4, y + 4, labelW - 8, labelH - 8);
+            // The name, in the window's language, shortened rather than
+            // spilling out of the label.
+            painter.setPen(Qt::black);
+            painter.setFont(nameFont);
+            const QString name = g_lang == Lang::Arabic || nameEn.isEmpty() ? nameAr : nameEn;
+            const QString shown = painter.fontMetrics().elidedText(name, Qt::ElideRight, box.width());
+            painter.drawText(QRect(box.left(), box.top(), box.width(), int(9 * mm)),
+                             Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, shown);
+            // The price, big: it is the thing the customer looks for.
+            painter.setFont(priceFont);
+            painter.drawText(QRect(box.left(), box.top() + int(10 * mm), box.width(), int(8 * mm)),
+                             Qt::AlignLeft | Qt::AlignVCenter, priceText);
+            if (!modules.isEmpty()) {
+                // Bars: 95 modules across the label's width, quiet zones at both
+                // ends, and the number under them for a person to read.
+                const int barTop = box.top() + int(19 * mm);
+                const int barHeight = int(9 * mm);
+                const double moduleWidth = double(box.width() - int(6 * mm)) / 95.0;
+                int cursor = box.left() + int(3 * mm);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(Qt::black);
+                for (int i = 0; i < modules.size(); ++i) {
+                    const double next = box.left() + int(3 * mm) + (i + 1) * moduleWidth;
+                    if (modules.at(i) == QLatin1Char('1'))
+                        painter.drawRect(QRectF(cursor, barTop, next - cursor + 0.5, barHeight));
+                    cursor = int(next);
+                }
+                painter.setBrush(Qt::NoBrush);
+                painter.setPen(Qt::black);
+                painter.setFont(digitFont);
+                painter.drawText(QRect(box.left(), barTop + barHeight, box.width(), int(4 * mm)),
+                                 Qt::AlignHCenter | Qt::AlignTop, ltrIsolate(barcode));
+            } else if (!barcode.isEmpty()) {
+                // A number that is not a full EAN-13: the digits, and no bars.
+                painter.setFont(digitFont);
+                painter.drawText(QRect(box.left(), box.top() + int(20 * mm), box.width(),
+                                       int(6 * mm)),
+                                 Qt::AlignLeft | Qt::AlignVCenter, ltrIsolate(barcode));
+            }
+        }
+    }
+    painter.end();
+    return true;
+}
+
 QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &small,
                         const QString &dataDir, const Handshake &handshake)
 {
@@ -5143,6 +5733,9 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
     {
         QString medicineId;
         QString name;
+        // The shelf as last read, so printing a label uses the same price and
+        // barcode the panel is showing rather than reading them again.
+        QJsonObject shelf;
     };
     auto state = QSharedPointer<State>::create();
 
@@ -5282,8 +5875,80 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
     formLayout->addWidget(addButton, 0);
     formLayout->addStretch(1);
     shelfLayout->addWidget(formRow);
+    // Counting the shelf. The figure the count is compared against is the one
+    // the program holds, printed beside the field: nobody is asked to count
+    // against a number they cannot see, and the last count of the same medicine
+    // sits under it so a second count has something to be read against.
+    auto *takeMeta = makeLabel(QString(), small, kMuted);
+    auto *countedField = formField(body, S("المعدود على الرف", "Counted on the shelf"));
+    // The hint is the only thing in an empty field, so the field is wide enough
+    // to show all of it: "Counted on the s..." is a field nobody can read.
+    {
+        const int needed = countedField->fontMetrics()
+                               .horizontalAdvance(countedField->placeholderText())
+                           + 30;
+        countedField->setMinimumWidth(qMax(150, qMin(280, needed)));
+        countedField->setMaximumWidth(qMax(150, qMin(280, needed)));
+    }
+    auto *takeButton = new QPushButton(S("سجّل الجرد", "Record the count"));
+    takeButton->setFont(body);
+    takeButton->setCursor(Qt::PointingHandCursor);
+    takeButton->setMinimumHeight(32);
+    takeButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #fff; color: %1; border: 1px solid %1; border-radius: 4px;"
+        " padding: 0 14px; }"
+        "QPushButton:disabled { color: #9AA3AF; border-color: #C9CFD6; }").arg(kAccent.name()));
+    takeButton->setEnabled(false);
+    auto *takeNote = makeLabel(QString(), small, kMuted);
+
+    // Price labels: the shelf's own name, price and barcode, printed on a sheet
+    // the shop puts on the boxes. The count is how many labels, not how many
+    // units: one label per box is the usual thing.
+    auto *labelRow = new QWidget;
+    auto *labelLayout = new QHBoxLayout;
+    labelLayout->setContentsMargins(0, 0, 0, 0);
+    labelLayout->setSpacing(8);
+    labelRow->setLayout(labelLayout);
+    auto *labelCopies = formField(body, S("عدد البطاقات", "Number of labels"));
+    labelCopies->setText(QStringLiteral("12"));
+    labelCopies->setMinimumWidth(140);
+    labelCopies->setMaximumWidth(170);
+    auto *labelButton = new QPushButton(S("اطبع بطاقات الأسعار", "Print price labels"));
+    labelButton->setFont(body);
+    labelButton->setCursor(Qt::PointingHandCursor);
+    labelButton->setMinimumHeight(32);
+    labelButton->setStyleSheet(
+        QStringLiteral("QPushButton { background: #fff; color: %1; border: 1px solid %1;"
+                       " border-radius: 4px; padding: 0 14px; }"
+                       "QPushButton:disabled { color: #9AA3AF; border-color: #C9CFD6; }")
+            .arg(kAccent.name()));
+    labelButton->setEnabled(false);
+    labelLayout->addWidget(labelCopies, 0);
+    labelLayout->addWidget(labelButton, 0);
+    labelLayout->addStretch(1);
+    auto *labelNote = makeLabel(QString(), small, kMuted);
+
     auto *formNote = makeLabel(QString(), small, kMuted);
     shelfLayout->addWidget(formNote);
+
+    // The count sits under the add-to-stock row, because it is the other thing
+    // the shop does at the shelf: one row puts units on it, the other says how
+    // many are really there.
+    auto *takeRow = new QWidget;
+    auto *takeLayout = new QHBoxLayout;
+    takeLayout->setContentsMargins(0, 0, 0, 0);
+    takeLayout->setSpacing(8);
+    takeRow->setLayout(takeLayout);
+    takeLayout->addWidget(countedField, 0);
+    takeLayout->addWidget(takeButton, 0);
+    takeLayout->addStretch(1);
+    shelfLayout->addWidget(takeMeta);
+    shelfLayout->addWidget(takeRow);
+    shelfLayout->addWidget(takeNote);
+    shelfLayout->addWidget(labelRow);
+    shelfLayout->addWidget(labelNote);
+
+
     shelfPanel->setVisible(false);
     layout->addWidget(shelfPanel, 1);
     // No stretch under the grid: the grid is the page, and every spare pixel of
@@ -5309,7 +5974,8 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
     };
 
     auto refreshShelf = [state, shelfPanel, shelfTitle, shelfMeta, lotsLayout, formNote, addButton,
-                         small, quantity, expiry, batch, dataDir]() {
+                         small, quantity, expiry, batch, dataDir, takeMeta, countedField,
+                         takeButton, takeNote, labelButton, labelNote]() {
         QLayoutItem *item = nullptr;
         while ((item = lotsLayout->takeAt(0)) != nullptr) {
             if (item->widget())
@@ -5322,6 +5988,12 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
             shelfMeta->clear();
             formNote->clear();
             addButton->setEnabled(false);
+            takeMeta->clear();
+            takeNote->clear();
+            countedField->clear();
+            takeButton->setEnabled(false);
+            labelButton->setEnabled(false);
+            labelNote->clear();
             return;
         }
         shelfPanel->setVisible(true);
@@ -5335,6 +6007,7 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
             return;
         }
         const QJsonObject shelf = reply.value(QStringLiteral("shelf")).toObject();
+        state->shelf = shelf;
         // The name the list showed, so picking an item does not rename it.
         shelfTitle->setText(isolateRuns(state->name.isEmpty()
                                             ? shelf.value(QStringLiteral("name")).toString()
@@ -5385,6 +6058,50 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
         quantity->clear();
         expiry->clear();
         batch->clear();
+
+        // What the count will be compared against. The program's own figure, in
+        // the words the shelf uses, and the last count of this medicine when
+        // there is one. A medicine the program has never held says so instead of
+        // showing a zero it cannot vouch for.
+        QJsonObject takeExtra;
+        takeExtra.insert(QStringLiteral("medicine_id"), state->medicineId);
+        QJsonObject takeReply;
+        QString takeError;
+        int system = shelf.value(QStringLiteral("on_hand")).toInt();
+        QString lastCount;
+        if (serviceCall(dataDir, QStringLiteral("stock_take_preview"), takeExtra, &takeReply,
+                        &takeError)) {
+            const QJsonObject line = takeReply.value(QStringLiteral("line")).toObject();
+            system = line.value(QStringLiteral("system_quantity")).toInt();
+            const QJsonObject prior = line.value(QStringLiteral("last_count")).toObject();
+            if (!prior.isEmpty()) {
+                // The day and the clock time, not the stored timestamp: a
+                // column of "2026-12-18T21:53:27" is a database talking.
+                const QString stamped = prior.value(QStringLiteral("taken_at")).toString();
+                const QString when = stamped.size() >= 16
+                                         ? dateText(stamped.left(10)) + QLatin1Char(' ')
+                                               + stamped.mid(11, 5)
+                                         : dateText(stamped);
+                const int difference = prior.value(QStringLiteral("difference_units")).toInt();
+                lastCount =
+                    S(" · آخر جرد %1: %2، فرق %3", " · last count %1: %2, difference %3")
+                        .arg(when,
+                             pieceCountText(prior.value(QStringLiteral("counted_quantity")).toInt()),
+                             QString::number(difference));
+            }
+        }
+        takeMeta->setText(tracked
+                              ? S("الجرد: المسجل على الرف %1%2",
+                                  "Stock take: the program holds %1%2").arg(pieceCountText(system),
+                                                                            lastCount)
+                              : S("الجرد: البرنامج لا يحمل رصيدًا لهذا الصنف بعد%1",
+                                  "Stock take: the program holds no quantity for this item yet%1")
+                                    .arg(lastCount));
+        takeNote->clear();
+        countedField->clear();
+        takeButton->setEnabled(true);
+        labelButton->setEnabled(true);
+        labelNote->clear();
     };
 
     auto select = [state, refreshShelf](const QString &id, const QString &name) {
@@ -5493,6 +6210,104 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
                          // changed. Reloaded now, so the list and the panel
                          // cannot disagree about how much is on the shelf.
                          searchNow(search->text());
+                     });
+
+    QObject::connect(takeButton, &QPushButton::clicked, page,
+                     [state, countedField, takeNote, takeButton, refreshShelf, refreshSummary,
+                      searchNow, search, dataDir]() {
+                         const QString typed = countedField->text().trimmed();
+                         bool countedOk = false;
+                         const int amount = typed.toInt(&countedOk);
+                         if (!countedOk || amount < 0) {
+                             takeNote->setText(
+                                 S("أدخل العدد الذي عدَدته، رقمًا صحيحًا.",
+                                   "Enter the number you counted, as a whole number."));
+                             return;
+                         }
+                         QJsonObject entry;
+                         entry.insert(QStringLiteral("medicine_id"), state->medicineId);
+                         entry.insert(QStringLiteral("counted_quantity"), amount);
+                         QJsonArray lines;
+                         lines.append(entry);
+                         QJsonObject extra;
+                         extra.insert(QStringLiteral("lines"), lines);
+                         QJsonObject reply;
+                         QString error;
+                         takeButton->setEnabled(false);
+                         if (!serviceCall(dataDir, QStringLiteral("stock_take_save"), extra, &reply,
+                                          &error)
+                             || reply.value(QStringLiteral("status")).toString()
+                                    != QLatin1String("ok")) {
+                             logBehindTheCounter("stock_take_save refused",
+                                                 reply.value(QStringLiteral("reason")).toString()
+                                                     + error);
+                             takeNote->setText(S("لم يُسجَّل الجرد. جرّب مرة أخرى.",
+                                                 "The count was not recorded. Try again."));
+                             takeButton->setEnabled(true);
+                             return;
+                         }
+                         const QJsonObject take = reply.value(QStringLiteral("take")).toObject();
+                         const int difference =
+                             take.value(QStringLiteral("difference_units")).toInt();
+                         // The count is recorded and the shelf has moved; the
+                         // panel and the row above are reloaded before the note
+                         // says so, so nothing on the page disagrees.
+                         refreshShelf();
+                         refreshSummary();
+                         searchNow(search->text());
+                         takeNote->setText(
+                             difference == 0
+                                 ? S("تم تسجيل الجرد: مطابق لما في البرنامج.",
+                                     "Count recorded: it matches what the program holds.")
+                                 : S("تم تسجيل الجرد وتعديل الرصيد. الفرق: %1",
+                                     "Count recorded and the shelf corrected. Difference: %1")
+                                       .arg(QString::number(difference)));
+                     });
+
+    QObject::connect(labelButton, &QPushButton::clicked, page,
+                     [state, labelCopies, labelButton, labelNote, body, dataDir]() {
+                         bool copiesOk = false;
+                         const int copies = labelCopies->text().trimmed().toInt(&copiesOk);
+                         if (!copiesOk || copies < 1 || copies > 240) {
+                             labelNote->setText(S("عدد البطاقات من 1 إلى 240، أي عشر ورقات.",
+                                                  "The number of labels is 1 to 240, which is "
+                                                  "ten sheets."));
+                             return;
+                         }
+                         const QJsonObject shelf = state->shelf;
+                         const QString barcode = shelf.value(QStringLiteral("barcode")).toString();
+                         // A price nobody recorded is not zero: the label says so
+                         // rather than printing a price the shop would have to
+                         // honour.
+                         const QString price =
+                             shelf.value(QStringLiteral("price_known")).toBool()
+                                 ? moneyText(shelf.value(QStringLiteral("price_piasters")).toInt())
+                                       + currencyWord()
+                                 : S("بلا سعر", "no price");
+                         const QString folder = QDir(dataDir).filePath(QStringLiteral("labels"));
+                         QDir().mkpath(folder);
+                         const QString path = QDir(folder).filePath(
+                             QStringLiteral("labels-%1.pdf").arg(state->medicineId));
+                         QString error;
+                         labelButton->setEnabled(false);
+                         if (!writeLabelSheet(path, shelf.value(QStringLiteral("name")).toString(),
+                                              shelf.value(QStringLiteral("name_en")).toString(),
+                                              price, barcode, copies, body, &error)) {
+                             logBehindTheCounter("labels failed", error);
+                             labelNote->setText(S("لم تُكتب البطاقات. جرّب مرة أخرى.",
+                                                  "The labels were not written. Try again."));
+                             labelButton->setEnabled(true);
+                             return;
+                         }
+                         labelButton->setEnabled(true);
+                         labelNote->setText(
+                             barcode.isEmpty()
+                                 ? S("كُتبت %1 بطاقة في %2. لا باركود لهذا الصنف، فالبطاقة تحمل الاسم والسعر.",
+                                     "Wrote %1 labels to %2. This item has no barcode, so the "
+                                     "label carries the name and the price.")
+                                       .arg(QString::number(copies), ltrIsolate(path))
+                                 : S("كُتبت %1 بطاقة في %2.", "Wrote %1 labels to %2.")
+                                       .arg(QString::number(copies), ltrIsolate(path)));
                      });
 
     refreshSummary();
@@ -5727,6 +6542,43 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
     saveLayout->addWidget(saveButton, 0);
     saveLayout->addStretch(1);
     panelLayout->addWidget(saveRow);
+
+    // The account: what the customer owes, and the two things a shop does about
+    // it - put goods on the account, or take a payment against it.
+    auto *accountRow = new QWidget;
+    accountRow->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *accountLayout = new QHBoxLayout;
+    accountLayout->setContentsMargins(0, 0, 0, 0);
+    accountLayout->setSpacing(8);
+    accountRow->setLayout(accountLayout);
+    auto *accountLabel = makeLabel(QString(), small, kMuted);
+    auto *accountAmount = formField(body, S("المبلغ", "Amount"));
+    {
+        const int needed =
+            accountAmount->fontMetrics().horizontalAdvance(accountAmount->placeholderText()) + 40;
+        accountAmount->setMinimumWidth(qMax(120, qMin(200, needed)));
+        accountAmount->setMaximumWidth(qMax(120, qMin(200, needed)));
+    }
+    auto *chargeButton = new QPushButton(S("على الحساب", "Put on the account"));
+    auto *payButton = new QPushButton(S("سجّل دفعة", "Record a payment"));
+    for (QPushButton *button : {chargeButton, payButton}) {
+        button->setFont(body);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setMinimumHeight(32);
+        button->setStyleSheet(
+            QStringLiteral("QPushButton { background: #fff; color: %1; border: 1px solid %1;"
+                           " border-radius: 8px; padding: 0 16px; }"
+                           "QPushButton:hover { background: %2; }"
+                           "QPushButton:disabled { color: #9AA3AF; border-color: #C9CFD6; }")
+                .arg(kInk.name(), kPaper.name()));
+        button->setEnabled(false);
+    }
+    accountLayout->addWidget(accountLabel, 0);
+    accountLayout->addWidget(accountAmount, 0);
+    accountLayout->addWidget(chargeButton, 0);
+    accountLayout->addWidget(payButton, 0);
+    accountLayout->addStretch(1);
+    panelLayout->addWidget(accountRow);
     auto *panelNote = makeLabel(QString(), small, kMuted);
     panelLayout->addWidget(panelNote);
 
@@ -5740,7 +6592,8 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
     panel->setVisible(false);
 
     auto showCustomer = [state, panelTitle, panelMeta, panelNote, name, phone, address, note,
-                         dataDir](const QJsonObject &customer) {
+                         dataDir, accountLabel, accountAmount, chargeButton,
+                         payButton](const QJsonObject &customer) {
         if (customer.isEmpty()) {
             state->customerId.clear();
             setLeadText(panelTitle, S("عميل جديد", "New customer"));
@@ -5750,7 +6603,23 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
             phone->clear();
             address->clear();
             note->clear();
+            accountLabel->setText(S("على الحساب: لا شيء", "On the account: nothing"));
+            accountAmount->clear();
+            chargeButton->setEnabled(false);
+            payButton->setEnabled(false);
             return;
+        }
+        {
+            // The account is what the entries say it is: a customer with none
+            // has nothing on it, and says so rather than showing a zero.
+            const int owed = customer.value(QStringLiteral("owed_piasters")).toInt();
+            accountLabel->setText(
+                owed == 0 ? S("على الحساب: لا شيء", "On the account: nothing")
+                          : S("على الحساب: %1 ج.م", "On the account: %1 EGP")
+                                .arg(moneyText(owed)));
+            accountAmount->clear();
+            chargeButton->setEnabled(true);
+            payButton->setEnabled(owed > 0);
         }
         state->customerId = customer.value(QStringLiteral("customer_id")).toString();
         setLeadText(panelTitle, customer.value(QStringLiteral("name")).toString());
@@ -5855,6 +6724,61 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
             fillHistory(customerId);
         }
     };
+
+    auto postEntry = [state, accountAmount, panelNote, chargeButton, payButton, loadCustomer,
+                      dataDir](const QString &kind) {
+        if (state->customerId.isEmpty()) {
+            panelNote->setText(S("اختر عميلًا أولًا.", "Pick a customer first."));
+            return;
+        }
+        const QString typed = accountAmount->text().trimmed();
+        int amount = 0;
+        if (!parseMoneyText(typed, &amount) || amount < 1) {
+            panelNote->setText(S("أدخل مبلغًا أكبر من صفر، مثل 25.50.",
+                                 "Enter an amount greater than zero, as in 25.50."));
+            return;
+        }
+        QJsonObject extra;
+        extra.insert(QStringLiteral("customer_id"), state->customerId);
+        extra.insert(QStringLiteral("kind"), kind);
+        extra.insert(QStringLiteral("amount_piasters"), amount);
+        QJsonObject reply;
+        QString error;
+        chargeButton->setEnabled(false);
+        payButton->setEnabled(false);
+        if (!serviceCall(dataDir, QStringLiteral("customer_entry_save"), extra, &reply, &error)
+            || reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
+            const QString reason = reply.value(QStringLiteral("reason")).toString();
+            logBehindTheCounter("customer_entry_save refused", reason + error);
+            if (reason.startsWith(QStringLiteral("ledger-payment-too-much")))
+                panelNote->setText(S("الدفعة أكبر من المبلغ المطلوب على الحساب.",
+                                     "The payment is more than is owed on the account."));
+            else
+                panelNote->setText(S("لم يُسجَّل المبلغ. جرّب مرة أخرى.",
+                                     "The amount was not recorded. Try again."));
+            loadCustomer(state->customerId);
+            return;
+        }
+        const QJsonObject written = reply.value(QStringLiteral("entry")).toObject();
+        // The panel is reloaded before the note speaks, so the balance on the
+        // page and the sentence about it are the same fact.
+        loadCustomer(state->customerId);
+        panelNote->setText(
+            kind == QLatin1String("charge")
+                ? S("سُجّل على الحساب %1 ج.م. المطلوب الآن %2 ج.م.",
+                    "Put %1 EGP on the account. Now owed: %2 EGP.")
+                      .arg(moneyText(amount),
+                           moneyText(written.value(QStringLiteral("owed_piasters")).toInt()))
+                : S("سُجّلت دفعة %1 ج.م. المطلوب الآن %2 ج.م.",
+                    "Payment of %1 EGP recorded. Now owed: %2 EGP.")
+                      .arg(moneyText(amount),
+                           moneyText(written.value(QStringLiteral("owed_piasters")).toInt())));
+    };
+
+    QObject::connect(chargeButton, &QPushButton::clicked, page,
+                     [postEntry]() { postEntry(QStringLiteral("charge")); });
+    QObject::connect(payButton, &QPushButton::clicked, page,
+                     [postEntry]() { postEntry(QStringLiteral("payment")); });
 
     auto find = [results, emptyList, listTail, dataDir](const QString &text) {
         results->setRowCount(0);
@@ -8514,6 +9438,336 @@ QWidget *buildSettings(const QFont &heading, const QFont &body, const QFont &sma
         // its button at the right.
         setLeadText(note, S("حُفظت بيانات الصيدلية.", "The shop's details are saved."));
     });
+    // A copy of the books in one file, and the way back to it. It sits in
+    // Settings because it is the shop's own business rather than a daily task:
+    // it is done before the machine goes for repair, at the end of a month, or
+    // before something big changes.
+    auto *backupPanel = new QWidget;
+    styleBox(backupPanel,
+             QStringLiteral("background: %1; border: 1px solid %2; border-radius: 6px;")
+                 .arg(kPanel.name(), kRule.name()));
+    auto *backupLayout = new QVBoxLayout;
+    backupLayout->setContentsMargins(14, 12, 14, 12);
+    backupLayout->setSpacing(8);
+    backupPanel->setLayout(backupLayout);
+    backupLayout->addWidget(makeLabel(
+        S("نسخة احتياطية: كل ما في البرنامج - الأدوية والمبيعات والأرصدة - في ملف واحد "
+          "يمكن نقله على فلاشة أو إرساله. الاستعادة تُرجع البيانات إلى اللحظة التي أُخذت "
+          "فيها النسخة.",
+          "A backup is everything the program holds - medicines, sales and balances - in one "
+          "file you can carry on a flash drive. Restoring puts the data back to the moment the "
+          "copy was taken."),
+        small, kMuted));
+
+    const QString primaryCss =
+        QStringLiteral("QPushButton { background: %1; color: %2; border: 1px solid %1;"
+                       " border-radius: 8px; padding: 0 18px; font-weight: bold; }"
+                       "QPushButton:hover { background: #CBE95F; border-color: #CBE95F; }")
+            .arg(kPrimary.name(), kOnPrimary.name());
+    const QString quietCss =
+        QStringLiteral("QPushButton { background: #FFFFFF; color: %1; border: 1px solid %2;"
+                       " border-radius: 8px; padding: 0 18px; font-weight: normal; }"
+                       "QPushButton:hover { background: #F7F7F7; }")
+            .arg(kInk.name(), kRule.name());
+
+    auto *backupRow = new QHBoxLayout;
+    backupRow->setContentsMargins(0, 0, 0, 0);
+    backupRow->setSpacing(8);
+    auto *backupNow = new QPushButton(S("احفظ نسخة", "Save a copy"));
+    backupNow->setFont(body);
+    backupNow->setCursor(Qt::PointingHandCursor);
+    backupNow->setMinimumHeight(32);
+    backupNow->setStyleSheet(primaryCss);
+    auto *backupElsewhere =
+        new QPushButton(S("احفظ نسخة في مجلد آخر", "Save a copy to another folder"));
+    backupElsewhere->setFont(body);
+    backupElsewhere->setCursor(Qt::PointingHandCursor);
+    backupElsewhere->setMinimumHeight(32);
+    backupElsewhere->setStyleSheet(quietCss);
+    backupRow->addWidget(backupNow, 0);
+    backupRow->addWidget(backupElsewhere, 0);
+    backupRow->addStretch(1);
+    backupLayout->addLayout(backupRow);
+
+    auto *restoreRow = new QHBoxLayout;
+    restoreRow->setContentsMargins(0, 0, 0, 0);
+    restoreRow->setSpacing(8);
+    auto *restoreFrom = new QPushButton(S("استعِد من ملف", "Restore from a file"));
+    restoreFrom->setFont(body);
+    restoreFrom->setCursor(Qt::PointingHandCursor);
+    restoreFrom->setMinimumHeight(32);
+    restoreFrom->setStyleSheet(quietCss);
+    restoreRow->addWidget(restoreFrom, 0);
+    restoreRow->addStretch(1);
+    backupLayout->addLayout(restoreRow);
+
+    auto *backupNote = makeLabel(QString(), small, kMuted);
+    backupNote->setWordWrap(true);
+    backupLayout->addWidget(backupNote);
+    // The folder the program keeps its own copies in, on a line of its own and
+    // in a left-to-right run: a path is Latin whatever the page's language, and
+    // an Arabic window would otherwise bend it round the words beside it.
+    auto *backupWhere = makeLabel(QString(), small, kMuted);
+    backupWhere->setWordWrap(true);
+    backupLayout->addWidget(backupWhere);
+    auto *backupPathLabel = makeLabel(QString(), small, kMuted);
+    backupPathLabel->setLayoutDirection(Qt::LeftToRight);
+    backupPathLabel->setAlignment(Qt::AlignLeft);
+    backupPathLabel->setWordWrap(true);
+    backupLayout->addWidget(backupPathLabel);
+
+    auto *backupList = new QWidget;
+    backupList->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *backupListLayout = new QVBoxLayout;
+    backupListLayout->setContentsMargins(0, 0, 0, 0);
+    backupListLayout->setSpacing(4);
+    backupList->setLayout(backupListLayout);
+    backupLayout->addWidget(backupList);
+    layout->addWidget(backupPanel, 0);
+
+    auto setBackupNote = [backupNote](const QString &text, bool bad) {
+        backupNote->setStyleSheet(QStringLiteral("color: %1; background: transparent;")
+                                      .arg(bad ? QStringLiteral("#B4232F") : kMuted.name()));
+        setLeadText(backupNote, text);
+    };
+    // What a copy holds, in the words the shop reads it in. A copy with no
+    // sales in it is not a fault - a new shop's first backup has none - so the
+    // sentence counts what is there instead of warning about what is not.
+    // What is inside a copy, as labelled figures. A count written into a
+    // sentence would have to agree with an Arabic noun - two of a thing is a
+    // dual and eleven of it is a singular - so the copy says what it holds the
+    // way the dashboard does, with the name of the thing and the number.
+    auto describe = [](const QJsonObject &counts) {
+        return S("المبيعات: %1، الأدوية: %2",
+                 "Sales: %1, medicines: %2")
+            .arg(counts.value(QStringLiteral("sales")).toInt())
+            .arg(counts.value(QStringLiteral("medicines")).toInt());
+    };
+
+    // Three of these call each other - a row's Restore button asks, the answer
+    // runs, the run refreshes the list - so the refresh is held on the heap and
+    // copied around: a plain std::function captured before it was filled in
+    // would be an empty one, and calling it throws.
+    auto refreshBackups = std::make_shared<std::function<void()>>();
+    std::function<void(const QString &)> askToRestore;
+    auto runRestore = [=](const QString &path) {
+        QJsonObject request;
+        request.insert(QStringLiteral("path"), path);
+        QJsonObject reply;
+        QString error;
+        if (!serviceCall(dataDir, QStringLiteral("backup_restore"), request, &reply, &error)
+            || reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
+            const QString reason = reply.value(QStringLiteral("reason")).toString();
+            QString said = S("لم تُستعد النسخة.", "The copy was not restored.");
+            if (reason == QLatin1String("backup-unreadable")
+                || reason == QLatin1String("backup-damaged")
+                || reason == QLatin1String("backup-not-dawak"))
+                said = S("هذا الملف ليس نسخة من بيانات البرنامج، ولم يُغيَّر شيء.",
+                         "That file is not a copy of the program's data, and nothing was "
+                         "changed.");
+            else if (reason == QLatin1String("unknown-backup"))
+                said = S("الملف غير موجود.", "That file is not there.");
+            else if (!reason.isEmpty())
+                said += QStringLiteral(" ") + reason;
+            else if (!error.isEmpty())
+                said += QStringLiteral(" ") + error;
+            setBackupNote(said, true);
+            return;
+        }
+        const QJsonObject counts = reply.value(QStringLiteral("counts")).toObject();
+        setBackupNote(S("تمّت الاستعادة. ", "Restored. ") + describe(counts)
+                          + S(" أغلق البرنامج وافتحه من جديد لتظهر البيانات في كل الصفحات.",
+                              " Close the program and open it again so every page shows it."),
+                      false);
+        (*refreshBackups)();
+    };
+    askToRestore = [=](const QString &path) {
+        QJsonObject request;
+        request.insert(QStringLiteral("path"), path);
+        QJsonObject inspected;
+        QString error;
+        if (!serviceCall(dataDir, QStringLiteral("backup_inspect"), request, &inspected, &error)
+            || inspected.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
+            setBackupNote(S("تعذّرت قراءة هذا الملف، ولم يُغيَّر شيء.",
+                            "That file could not be read, and nothing was changed."),
+                          true);
+            return;
+        }
+        const QJsonObject counts = inspected.value(QStringLiteral("counts")).toObject();
+        QDialog dialog(page);
+        dialog.setWindowTitle(S("الاستعادة من نسخة", "Restore from a copy"));
+        // A solid card, not a wash: the page behind a dialog must not show
+        // through the words that ask about replacing the shop's books.
+        dialog.setObjectName(QStringLiteral("restoreCopyDialog"));
+        dialog.setStyleSheet(QStringLiteral("#restoreCopyDialog { background: #FFFFFF;"
+                                            " border: 1px solid %1; }")
+                                 .arg(kRule.name()));
+        dialog.setMinimumWidth(440);
+        auto *dl = new QVBoxLayout(&dialog);
+        dl->setContentsMargins(18, 14, 18, 14);
+        dl->setSpacing(8);
+        auto *head = makeLabel(S("نسخة بتاريخ", "A copy taken"), body, kInk);
+        head->setWordWrap(true);
+        dl->addWidget(head);
+        // The moment the copy was taken, on its own line and left to right: an
+        // Arabic paragraph given the whole stamp puts the time before the date.
+        auto *when = makeLabel(inspected.value(QStringLiteral("made")).toString(), body, kInk);
+        when->setLayoutDirection(Qt::LeftToRight);
+        // The digits read left to right, but the line stays on the side the
+        // page starts from: an Arabic dialog with its date pinned to the far
+        // left reads as a line that lost its heading.
+        when->setAlignment(g_lang == Lang::Arabic ? Qt::AlignRight : Qt::AlignLeft);
+        dl->addWidget(when);
+        auto *bodyText = makeLabel(describe(counts), body, kInk);
+        bodyText->setWordWrap(true);
+        dl->addWidget(bodyText);
+        auto *warn = makeLabel(
+            S("سيُستبدل ما في البرنامج الآن ببيانات هذه النسخة، وكل ما سُجّل بعدها لن يبقى "
+              "في البرنامج. يُحفظ ما هو الآن في ملف قبل الاستبدال، ويمكن الرجوع إليه بنفس "
+              "الطريقة.",
+              "What the program holds now will be replaced by this copy, and anything recorded "
+              "after it will no longer be in the program. What is there now is saved to a file "
+              "before the change, and can be brought back the same way."),
+            small, kMuted);
+        warn->setWordWrap(true);
+        dl->addWidget(warn);
+        auto *buttons = new QHBoxLayout;
+        buttons->setContentsMargins(0, 6, 0, 0);
+        buttons->setSpacing(8);
+        auto *go = new QPushButton(S("استعِد", "Restore"));
+        go->setFont(body);
+        go->setCursor(Qt::PointingHandCursor);
+        go->setMinimumHeight(32);
+        go->setStyleSheet(primaryCss);
+        auto *cancel = new QPushButton(S("إلغاء", "Cancel"));
+        cancel->setFont(body);
+        cancel->setCursor(Qt::PointingHandCursor);
+        cancel->setMinimumHeight(32);
+        cancel->setStyleSheet(quietCss);
+        buttons->addWidget(go, 0);
+        buttons->addWidget(cancel, 0);
+        buttons->addStretch(1);
+        dl->addLayout(buttons);
+        QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+        QObject::connect(go, &QPushButton::clicked, &dialog, &QDialog::accept);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        runRestore(path);
+    };
+
+    *refreshBackups = [=]() {
+        while (QLayoutItem *item = backupListLayout->takeAt(0)) {
+            if (QWidget *widget = item->widget())
+                widget->deleteLater();
+            delete item;
+        }
+        QJsonObject reply;
+        QString error;
+        if (!serviceCall(dataDir, QStringLiteral("backup_list"), QJsonObject(), &reply, &error)
+            || reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
+            backupWhere->setText(QString());
+            return;
+        }
+        const QString folder = reply.value(QStringLiteral("folder")).toString();
+        const QJsonArray backups = reply.value(QStringLiteral("backups")).toArray();
+        backupWhere->setText(backups.isEmpty()
+                                 ? S("لا نسخة محفوظة بعد.", "No copy kept yet.")
+                                 : S("النسخ المحفوظة:", "The copies kept:"));
+        // The folder on its own line, left to right: a path is Latin whatever
+        // the page's language, and on an Arabic page the path would otherwise be
+        // bent round the words beside it and lose its first slash.
+        backupPathLabel->setText(folder);
+        // The five newest, which is what a shop reaches for; an older one is
+        // still on the disk and can be brought back with the button above.
+        for (int i = 0; i < backups.size() && i < 5; ++i) {
+            const QJsonObject one = backups.at(i).toObject();
+            auto *row = new QWidget;
+            row->setStyleSheet(QStringLiteral("background: transparent;"));
+            auto *rowLayout = new QHBoxLayout;
+            rowLayout->setContentsMargins(0, 0, 0, 0);
+            rowLayout->setSpacing(8);
+            row->setLayout(rowLayout);
+            const double bytes = one.value(QStringLiteral("bytes")).toDouble();
+            // The date and the time read left to right in both languages: they
+            // are digits and punctuation, and an Arabic paragraph puts the time
+            // before the date when it is handed the whole thing as one line.
+            auto *when = makeLabel(one.value(QStringLiteral("made")).toString(), small, kInk);
+            when->setLayoutDirection(Qt::LeftToRight);
+            rowLayout->addWidget(when, 1);
+            // Kilobytes stop being readable at a shop's size, so a copy over a
+            // megabyte is described in megabytes.
+            auto *size = makeLabel(
+                bytes >= 1024.0 * 1024.0
+                    ? S("%1 ميجابايت", "%1 MB")
+                          .arg(QString::number(bytes / (1024.0 * 1024.0), 'f', 1))
+                    : S("%1 كيلوبايت", "%1 KB").arg(QString::number(bytes / 1024.0, 'f', 0)),
+                small, kMuted);
+            rowLayout->addWidget(size, 0);
+            auto *take = new QPushButton(S("استعِد", "Restore"));
+            take->setFont(small);
+            take->setCursor(Qt::PointingHandCursor);
+            take->setMinimumHeight(26);
+            take->setStyleSheet(quietCss);
+            const QString path = one.value(QStringLiteral("path")).toString();
+            QObject::connect(take, &QPushButton::clicked, page,
+                             [askToRestore, path]() { askToRestore(path); });
+            rowLayout->addWidget(take, 0);
+            backupListLayout->addWidget(row);
+        }
+    };
+
+    QObject::connect(backupNow, &QPushButton::clicked, page, [=]() {
+        QJsonObject reply;
+        QString error;
+        if (!serviceCall(dataDir, QStringLiteral("backup_create"), QJsonObject(), &reply, &error)
+            || reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
+            setBackupNote(S("لم تُحفظ النسخة: ", "The copy was not saved: ")
+                              + (error.isEmpty() ? reply.value(QStringLiteral("reason")).toString()
+                                                 : error),
+                          true);
+            return;
+        }
+        const QJsonObject counts = reply.value(QStringLiteral("counts")).toObject();
+        (*refreshBackups)();
+        // The path goes on the line of its own, left to right, rather than into
+        // the sentence: a Latin path inside an Arabic sentence loses its first
+        // slash to the text direction.
+        backupPathLabel->setText(reply.value(QStringLiteral("path")).toString());
+        setBackupNote(S("حُفظت نسخة. ", "A copy is saved. ") + describe(counts), false);
+    });
+    QObject::connect(backupElsewhere, &QPushButton::clicked, page, [=]() {
+        const QString folder =
+            chooseFolder(page, S("اختر مجلد النسخة", "Choose the folder for the copy"));
+        if (folder.isEmpty())
+            return;
+        QJsonObject request;
+        request.insert(QStringLiteral("folder"), folder);
+        QJsonObject reply;
+        QString error;
+        if (!serviceCall(dataDir, QStringLiteral("backup_create"), request, &reply, &error)
+            || reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
+            setBackupNote(S("لم تُحفظ النسخة في هذا المجلد: ",
+                            "The copy could not be saved in that folder: ")
+                              + (error.isEmpty() ? reply.value(QStringLiteral("reason")).toString()
+                                                 : error),
+                          true);
+            return;
+        }
+        const QJsonObject counts = reply.value(QStringLiteral("counts")).toObject();
+        (*refreshBackups)();
+        backupPathLabel->setText(reply.value(QStringLiteral("path")).toString());
+        setBackupNote(S("حُفظت نسخة. ", "A copy is saved. ") + describe(counts), false);
+    });
+    QObject::connect(restoreFrom, &QPushButton::clicked, page, [=]() {
+        const QString path = chooseFileToOpen(
+            page, S("اختر ملف النسخة", "Choose the copy"),
+            QStringLiteral("DAWAK (*.db);;All files (*)"));
+        if (path.isEmpty())
+            return;
+        askToRestore(path);
+    });
+    (*refreshBackups)();
+
     return page;
 }
 
@@ -9638,9 +10892,9 @@ QWidget *buildProducts(const QFont &heading, const QFont &body, const QFont &sma
     // same code, so the counts he is shown are the ones that happen.
     QObject::connect(importButton, &QPushButton::clicked, page,
                      [page, dataDir, body, small, runSearch, search]() {
-                         const QString path = QFileDialog::getOpenFileName(
+                         const QString path = chooseFileToOpen(
                              page, S("اختر ملف قائمة الأدوية", "Choose the medicine list file"),
-                             QString(), QStringLiteral("CSV (*.csv)"));
+                             QStringLiteral("CSV (*.csv)"));
                          if (path.isEmpty())
                              return;
                          QJsonObject request;
@@ -10022,6 +11276,37 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
     saveLayout->addWidget(saveButton, 0);
     saveLayout->addStretch(1);
     panelLayout->addWidget(saveRow);
+
+    // Paying the supplier. The debt is what it is; this is the row that moves
+    // it, and it takes the amount in pounds as the shop would say it.
+    auto *payRow = new QWidget;
+    payRow->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *payLayout = new QHBoxLayout;
+    payLayout->setContentsMargins(0, 0, 0, 0);
+    payLayout->setSpacing(8);
+    payRow->setLayout(payLayout);
+    auto *payAmount = formField(body, S("المبلغ المدفوع", "Amount paid"));
+    {
+        const int needed =
+            payAmount->fontMetrics().horizontalAdvance(payAmount->placeholderText()) + 34;
+        payAmount->setMinimumWidth(qMax(140, qMin(230, needed)));
+        payAmount->setMaximumWidth(qMax(140, qMin(230, needed)));
+    }
+    auto *payButton = new QPushButton(S("سجّل دفعة للمورد", "Record a payment to the supplier"));
+    payButton->setFont(body);
+    payButton->setCursor(Qt::PointingHandCursor);
+    payButton->setMinimumHeight(32);
+    payButton->setStyleSheet(
+        QStringLiteral("QPushButton { background: #fff; color: %1; border: 1px solid %1;"
+                       " border-radius: 8px; padding: 0 16px; }"
+                       "QPushButton:hover { background: %2; }"
+                       "QPushButton:disabled { color: #9AA3AF; border-color: #C9CFD6; }")
+            .arg(kInk.name(), kPaper.name()));
+    payButton->setEnabled(false);
+    payLayout->addWidget(payAmount, 0);
+    payLayout->addWidget(payButton, 0);
+    payLayout->addStretch(1);
+    panelLayout->addWidget(payRow);
     auto *panelNote = makeLabel(QString(), small, kMuted);
     panelLayout->addWidget(panelNote);
     layout->addWidget(panel, 0);
@@ -10030,14 +11315,16 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
     panel->setVisible(false);
 
     auto showSupplier = [state, panelTitle, panelMeta, panelOwed, panelNote, name, phone, address,
-                         opening, notes, cashButton, creditButton,
-                         creditDays](const QJsonObject &supplier) {
+                         opening, notes, cashButton, creditButton, creditDays, payAmount,
+                         payButton](const QJsonObject &supplier) {
         if (supplier.isEmpty()) {
             state->supplierId.clear();
             panelTitle->setText(S("مورد جديد", "New supplier"));
             panelMeta->clear();
             panelOwed->clear();
             panelNote->clear();
+            payAmount->clear();
+            payButton->setEnabled(false);
             name->clear();
             phone->clear();
             address->clear();
@@ -10052,6 +11339,9 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
         panelTitle->setText(supplier.value(QStringLiteral("name")).toString());
         const int purchases = supplier.value(QStringLiteral("purchase_count")).toInt();
         const int owed = supplier.value(QStringLiteral("owed_piasters")).toInt();
+        // Paying is offered only where there is something to pay.
+        payAmount->clear();
+        payButton->setEnabled(owed > 0);
         const QString owedText =
             moneyText(owed) + S(" ج.م مستحقة", " EGP owed");
         const QString purchasesText =
@@ -10155,6 +11445,57 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
                              .value(QStringLiteral("supplier_id"))
                              .toString());
     });
+
+    QObject::connect(payButton, &QPushButton::clicked, page,
+                     [state, payAmount, payButton, panelNote, loadSupplier, find, search,
+                      dataDir]() {
+                         if (state->supplierId.isEmpty()) {
+                             panelNote->setText(S("اختر موردًا أولًا.",
+                                                  "Pick a supplier first."));
+                             return;
+                         }
+                         int amount = 0;
+                         if (!parseMoneyText(payAmount->text().trimmed(), &amount) || amount < 1) {
+                             panelNote->setText(S("أدخل مبلغًا أكبر من صفر، مثل 250.00.",
+                                                  "Enter an amount greater than zero, as in "
+                                                  "250.00."));
+                             return;
+                         }
+                         QJsonObject extra;
+                         extra.insert(QStringLiteral("supplier_id"), state->supplierId);
+                         extra.insert(QStringLiteral("amount_piasters"), amount);
+                         QJsonObject reply;
+                         QString error;
+                         payButton->setEnabled(false);
+                         if (!serviceCall(dataDir, QStringLiteral("supplier_payment_save"), extra,
+                                          &reply, &error)
+                             || reply.value(QStringLiteral("status")).toString()
+                                    != QLatin1String("ok")) {
+                             const QString reason = reply.value(QStringLiteral("reason")).toString();
+                             logBehindTheCounter("supplier_payment_save refused", reason + error);
+                             if (reason.startsWith(QStringLiteral("supplier-payment-too-much")))
+                                 panelNote->setText(
+                                     S("المبلغ أكبر مما هو مستحق لهذا المورد.",
+                                       "The amount is more than is owed to this supplier."));
+                             else
+                                 panelNote->setText(S("لم تُسجَّل الدفعة. جرّب مرة أخرى.",
+                                                      "The payment was not recorded. Try again."));
+                             loadSupplier(state->supplierId);
+                             return;
+                         }
+                         const QJsonObject written =
+                             reply.value(QStringLiteral("payment")).toObject();
+                         // The page and the list are reloaded before the note
+                         // speaks, so the balance and the sentence agree.
+                         loadSupplier(state->supplierId);
+                         find(search->text());
+                         panelNote->setText(
+                             S("سُجّلت دفعة %1 ج.م. المستحق الآن %2 ج.م.",
+                               "Payment of %1 EGP recorded. Now owed: %2 EGP.")
+                                 .arg(moneyText(amount),
+                                      moneyText(written.value(QStringLiteral("owed_piasters"))
+                                                    .toInt())));
+                     });
 
     auto *debounce = new QTimer(page);
     debounce->setSingleShot(true);
@@ -10841,13 +12182,48 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
     actionLayout->addWidget(receiveButton, 0);
     actionLayout->addStretch(1);
     panelLayout->addWidget(actionRow);
+
+    // Goods going back. A received order is the only thing that can be
+    // returned against, so this row appears only on one, and it works on the
+    // line picked in the table above it: the medicine is the line's, not
+    // something to be typed again and mistyped.
+    auto *returnRow = new QWidget;
+    returnRow->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *returnLayout = new QHBoxLayout;
+    returnLayout->setContentsMargins(0, 0, 0, 0);
+    returnLayout->setSpacing(8);
+    returnRow->setLayout(returnLayout);
+    auto *returnField = formField(body, S("الكمية المرتجعة", "Quantity to return"));
+    {
+        const int needed = returnField->fontMetrics()
+                               .horizontalAdvance(returnField->placeholderText())
+                           + 30;
+        returnField->setMinimumWidth(qMax(150, qMin(260, needed)));
+        returnField->setMaximumWidth(qMax(150, qMin(260, needed)));
+    }
+    auto *returnButton =
+        new QPushButton(S("أرجع السطر إلى المورد", "Return the line to the supplier"));
+    returnButton->setFont(body);
+    returnButton->setCursor(Qt::PointingHandCursor);
+    returnButton->setMinimumHeight(32);
+    returnButton->setStyleSheet(
+        QStringLiteral("QPushButton { background: #fff; color: %1; border: 1px solid %1;"
+                       " border-radius: 8px; padding: 0 18px; }"
+                       "QPushButton:hover { background: %2; }").arg(kInk.name(), kPaper.name()));
+    returnLayout->addWidget(returnField, 0);
+    returnLayout->addWidget(returnButton, 0);
+    returnLayout->addStretch(1);
+    panelLayout->addWidget(returnRow);
+    auto *returnNote = makeLabel(QString(), small, kMuted);
+    panelLayout->addWidget(returnNote);
     auto *panelNote = makeLabel(QString(), small, kMuted);
     panelLayout->addWidget(panelNote);
     layout->addWidget(panel, 0);
     panel->setVisible(false);
 
     auto showPurchase = [state, panelTitle, panelMeta, panelTotal, panelNote, lineTable,
-                         receiveButton, actionRow](const QJsonObject &purchase) {
+                         receiveButton, actionRow, returnRow, returnButton,
+                         returnField](const QJsonObject &purchase) {
         state->purchaseId = purchase.value(QStringLiteral("purchase_id")).toString();
         const QString status = purchase.value(QStringLiteral("status")).toString();
         const bool received = status == QLatin1String("received");
@@ -10895,6 +12271,9 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
             const QString nameEn = line.value(QStringLiteral("name_en")).toString();
             auto *nameItem = new QTableWidgetItem(isolateRuns(
                 g_lang == Lang::Arabic ? nameAr : (nameEn.isEmpty() ? nameAr : nameEn)));
+            // The line remembers which medicine it is, so a return can name it
+            // without the program matching on a name.
+            nameItem->setData(Qt::UserRole, line.value(QStringLiteral("medicine_id")).toString());
             lineTable->setItem(row, 0, nameItem);
             auto *quantityItem = new QTableWidgetItem(QString::number(
                 line.value(QStringLiteral("quantity")).toInt()));
@@ -10924,6 +12303,9 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
         // same stock twice.
         receiveButton->setVisible(!received);
         actionRow->setVisible(!received);
+        returnRow->setVisible(received);
+        returnButton->setEnabled(received);
+        returnField->clear();
         panelNote->clear();
     };
 
@@ -10941,6 +12323,76 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
             showPurchase(reply.value(QStringLiteral("purchase")).toObject());
         }
     };
+
+    QObject::connect(returnButton, &QPushButton::clicked, page,
+                     [state, lineTable, returnField, returnNote, returnButton, loadPurchase,
+                      dataDir]() {
+                         const int row = lineTable->currentRow();
+                         if (row < 0) {
+                             returnNote->setText(S("اختر سطرًا من الأمر أولًا.",
+                                                   "Pick a line on the order first."));
+                             return;
+                         }
+                         const QString medicineId =
+                             lineTable->item(row, 0)
+                                 ? lineTable->item(row, 0)->data(Qt::UserRole).toString()
+                                 : QString();
+                         bool quantityOk = false;
+                         const int quantity = returnField->text().trimmed().toInt(&quantityOk);
+                         if (!quantityOk || quantity < 1) {
+                             returnNote->setText(S("أدخل كمية أكبر من صفر.",
+                                                   "Enter a quantity greater than zero."));
+                             return;
+                         }
+                         QJsonObject entry;
+                         entry.insert(QStringLiteral("medicine_id"), medicineId);
+                         entry.insert(QStringLiteral("quantity"), quantity);
+                         QJsonArray lines;
+                         lines.append(entry);
+                         QJsonObject extra;
+                         extra.insert(QStringLiteral("purchase_id"), state->purchaseId);
+                         extra.insert(QStringLiteral("lines"), lines);
+                         QJsonObject reply;
+                         QString error;
+                         returnButton->setEnabled(false);
+                         if (!serviceCall(dataDir, QStringLiteral("purchase_return_save"), extra,
+                                          &reply, &error)
+                             || reply.value(QStringLiteral("status")).toString()
+                                    != QLatin1String("ok")) {
+                             const QString reason = reply.value(QStringLiteral("reason")).toString();
+                             logBehindTheCounter("purchase_return_save refused", reason + error);
+                             if (reason.startsWith(QStringLiteral("return-too-many")))
+                                 returnNote->setText(
+                                     S("لا يمكن إرجاع أكثر مما بقي من هذا الأمر.",
+                                       "You cannot return more than is left on this order."));
+                             else if (reason.startsWith(
+                                          QStringLiteral("return-not-enough-stock")))
+                                 returnNote->setText(
+                                     S("الرف لم يعد يحمل هذا العدد من هذا الأمر: بعضه بيع.",
+                                       "The shelf no longer holds that many from this order: "
+                                       "some of it has been sold."));
+                             else
+                                 returnNote->setText(S("لم يُسجَّل الإرجاع. جرّب مرة أخرى.",
+                                                       "The return was not recorded. Try again."));
+                             returnButton->setEnabled(true);
+                             return;
+                         }
+                         const QJsonObject doc =
+                             reply.value(QStringLiteral("purchase_return")).toObject();
+                         // The panel is reloaded before the note speaks, so the
+                         // lines and the note cannot disagree about the shelf.
+                         loadPurchase(state->purchaseId);
+                         returnButton->setEnabled(true);
+                         returnNote->setText(
+                             doc.value(QStringLiteral("cost_recorded")).toBool()
+                                 ? S("سُجّل الإرجاع. قيمته %1.",
+                                     "Return recorded. Its value is %1.")
+                                       .arg(moneyText(doc.value(QStringLiteral("total_piasters"))
+                                                          .toInt()))
+                                 : S("سُجّل الإرجاع بلا قيمة: سعر هذه الدفعة غير مسجّل.",
+                                     "Return recorded with no value: the cost of that batch is "
+                                     "not recorded."));
+                     });
 
     auto find = [results, emptyList, dataDir](const QString &text) {
         results->setRowCount(0);
@@ -11142,6 +12594,95 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
 
     auto *monthLine = makeLabel(QString(), small, kMuted);
     layout->addWidget(monthLine);
+
+    // The close of the day. It sits above the expenses because it is the last
+    // thing done in a working day, and because it needs the day's money in and
+    // money out that the cards above already show: what should be in the drawer
+    // is that figure carried forward, and the shop counts what is really there.
+    auto *closePanel = new QWidget;
+    styleBox(closePanel, QStringLiteral("background: %1; border: 1px solid %2; border-radius: 6px;")
+                             .arg(kPanel.name(), kRule.name()));
+    auto *closeLayout = new QVBoxLayout;
+    closeLayout->setContentsMargins(14, 10, 14, 10);
+    closeLayout->setSpacing(6);
+    closePanel->setLayout(closeLayout);
+
+    auto *closeHead = new QHBoxLayout;
+    closeHead->setContentsMargins(0, 0, 0, 0);
+    closeHead->setSpacing(8);
+    closeHead->addWidget(makeLabel(S("إغلاق اليوم", "Closing the day"), body, kInk), 0);
+    closeHead->addStretch(1);
+    auto *closeDayLabel = makeLabel(QString(), small, kMuted);
+    closeDayLabel->setLayoutDirection(Qt::LeftToRight);
+    closeDayLabel->setText(QDate::currentDate().toString(Qt::ISODate));
+    closeHead->addWidget(closeDayLabel, 0);
+    closeLayout->addLayout(closeHead);
+
+    auto *expectedLabel = makeLabel(QString(), body, kInk);
+    expectedLabel->setWordWrap(true);
+    closeLayout->addWidget(expectedLabel);
+    auto *expectedNote = makeLabel(QString(), small, kMuted);
+    expectedNote->setWordWrap(true);
+    closeLayout->addWidget(expectedNote);
+
+    auto *countRow = new QWidget;
+    countRow->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *countLayout = new QHBoxLayout;
+    countLayout->setContentsMargins(0, 0, 0, 0);
+    countLayout->setSpacing(10);
+    countRow->setLayout(countLayout);
+    auto *countedBox = new QWidget;
+    countedBox->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *countedColumn = new QVBoxLayout;
+    countedColumn->setContentsMargins(0, 0, 0, 0);
+    countedColumn->setSpacing(2);
+    countedBox->setLayout(countedColumn);
+    countedColumn->addWidget(makeLabel(S("المعدود في الدرج (ج.م)", "Counted in the drawer (EGP)"),
+                                       small, kMuted));
+    auto *counted = formField(body, QStringLiteral("0.00"));
+    counted->setMaximumWidth(160);
+    countedColumn->addWidget(counted);
+    countLayout->addWidget(countedBox, 0);
+    auto *noteBox = new QWidget;
+    noteBox->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *noteColumn = new QVBoxLayout;
+    noteColumn->setContentsMargins(0, 0, 0, 0);
+    noteColumn->setSpacing(2);
+    noteBox->setLayout(noteColumn);
+    noteColumn->addWidget(makeLabel(S("ملاحظات على اليوم", "A note about the day"), small, kMuted));
+    auto *closeNoteField = formField(body, QString());
+    noteColumn->addWidget(closeNoteField);
+    countLayout->addWidget(noteBox, 1);
+    auto *closeButton = new QPushButton(S("أغلق اليوم", "Close the day"));
+    closeButton->setFont(body);
+    closeButton->setCursor(Qt::PointingHandCursor);
+    closeButton->setMinimumHeight(32);
+    closeButton->setStyleSheet(
+        QStringLiteral("QPushButton { background: %1; color: %2; border: 1px solid %1;"
+                       " border-radius: 8px; padding: 0 18px; font-weight: bold; }"
+                       "QPushButton:hover { background: #CBE95F; border-color: #CBE95F; }")
+            .arg(kPrimary.name(), kOnPrimary.name()));
+    // The button on a row of its own, the way Settings puts its Save: the
+    // leading edge of the panel in both languages, not trailing behind the
+    // fields where an Arabic reader looks last.
+    auto *closeRow = new QWidget;
+    closeRow->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *closeRowLayout = new QHBoxLayout;
+    closeRowLayout->setContentsMargins(0, 0, 0, 0);
+    closeRowLayout->setSpacing(8);
+    closeRow->setLayout(closeRowLayout);
+    closeRowLayout->addWidget(closeButton, 0);
+    closeRowLayout->addStretch(1);
+    closeLayout->addWidget(countRow);
+    closeLayout->addWidget(closeRow);
+
+    auto *closeLine = makeLabel(QString(), small, kMuted);
+    closeLine->setWordWrap(true);
+    closeLayout->addWidget(closeLine);
+    auto *closeList = makeLabel(QString(), small, kMuted);
+    closeList->setWordWrap(true);
+    closeLayout->addWidget(closeList);
+    layout->addWidget(closePanel, 0);
 
     auto *search = new QLineEdit;
     search->setFont(body);
@@ -11474,10 +13015,150 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
                          loadSummary();
                      });
 
+    // What the drawer should hold tonight, read from the service rather than
+    // worked out here: the figure starts either from the cash the shop typed in
+    // Settings or from what it counted at the close before this one, and the
+    // program says which in words under the number.
+    auto showClose = [expectedLabel, expectedNote, counted, closeButton, countRow, closeLine,
+                      closeDayLabel, closeRow](const QJsonObject &reply) {
+        const QJsonObject previewFigures = reply.value(QStringLiteral("preview")).toObject();
+        const QJsonObject closed = reply.value(QStringLiteral("closed")).toObject();
+        const QString day = previewFigures.value(QStringLiteral("day")).toString();
+        if (!day.isEmpty())
+            closeDayLabel->setText(day);
+        const int expected = previewFigures.value(QStringLiteral("expected_cash_piasters")).toInt();
+        expectedLabel->setText(S("المتوقع في الدرج: ", "Expected in the drawer: ")
+                               + moneyText(expected) + currencyWord());
+        const QString startsFrom =
+            previewFigures.value(QStringLiteral("starts_from")).toString();
+        const QJsonObject previous = previewFigures.value(QStringLiteral("previous")).toObject();
+        if (startsFrom == QLatin1String("previous-close")) {
+            expectedNote->setText(
+                S("يبدأ من %1 ج.م، وهو ما عُدّ عند إغلاق يوم %2، ويضاف إليه دخل اليوم ويُخصم "
+                  "منه خرجه.",
+                  "It starts from %1 EGP, what was counted when %2 was closed, and this day's "
+                  "money in is added and its money out taken away.")
+                    .arg(moneyText(previous.value(QStringLiteral("counted_cash_piasters")).toInt()))
+                    .arg(previous.value(QStringLiteral("day")).toString()));
+        } else if (startsFrom == QLatin1String("opening-cash")) {
+            expectedNote->setText(
+                S("يبدأ من %1 ج.م، وهو النقد الذي كتبته في الإعدادات قبل أول بيع، ويُحسب عليه كل "
+                  "ما جرى في البرنامج حتى اليوم.",
+                  "It starts from %1 EGP, the cash you wrote in Settings before the first sale, "
+                  "and everything the program has recorded up to today is counted on it.")
+                    .arg(moneyText(previewFigures.value(QStringLiteral("opening_cash_piasters"))
+                                       .toInt())));
+        } else {
+            expectedNote->setText(
+                S("لم تكتب النقد الذي كان في الدرج قبل البرنامج، فالحساب يبدأ من أول بيع سجّله "
+                  "البرنامج. اكتبه في الإعدادات ليكون الرقم كاملًا.",
+                  "The cash that was in the drawer before the program is not written in "
+                  "Settings, so the figure starts from the first sale the program recorded. "
+                  "Write it there and the number is whole."));
+        }
+        if (!closed.isEmpty()) {
+            const int countedBefore =
+                closed.value(QStringLiteral("counted_cash_piasters")).toInt();
+            const int difference = closed.value(QStringLiteral("difference_piasters")).toInt();
+            // The day is closed: the count and the button are both gone, because
+            // a day is closed once and a button left there invites a second
+            // press that would only be refused.
+            countRow->setVisible(false);
+            closeRow->setVisible(false);
+            closeLine->setStyleSheet(
+                QStringLiteral("color: %1; background: transparent;").arg(kMuted.name()));
+            setLeadText(closeLine,
+                        S("أُغلق هذا اليوم: المعدود %1 ج.م، والفرق %2 ج.م.",
+                          "This day is closed: counted %1 EGP, a difference of %2 EGP.")
+                            .arg(moneyText(countedBefore), signedMoneyText(difference)));
+        } else {
+            countRow->setVisible(true);
+            closeRow->setVisible(true);
+            closeLine->clear();
+        }
+    };
+
+    auto loadClose = [dataDir, showClose, closeList, counted]() {
+        Q_UNUSED(counted)
+        QJsonObject reply;
+        QString error;
+        if (!serviceCall(dataDir, QStringLiteral("day_close_preview"), QJsonObject(), &reply,
+                         &error)) {
+            logBehindTheCounter("day_close_preview failed", error);
+            return;
+        }
+        showClose(reply);
+        QJsonObject listReply;
+        if (!serviceCall(dataDir, QStringLiteral("day_close_list"), QJsonObject(), &listReply,
+                         &error)) {
+            logBehindTheCounter("day_close_list failed", error);
+            return;
+        }
+        QStringList lines;
+        for (const QJsonValue &value : listReply.value(QStringLiteral("closures")).toArray()) {
+            const QJsonObject closure = value.toObject();
+            lines << S("%1: المتوقع %2، المعدود %3، الفرق %4",
+                       "%1: expected %2, counted %3, difference %4")
+                         .arg(closure.value(QStringLiteral("day")).toString(),
+                              moneyText(closure.value(QStringLiteral("expected_cash_piasters"))
+                                            .toInt()),
+                              moneyText(closure.value(QStringLiteral("counted_cash_piasters"))
+                                            .toInt()),
+                              signedMoneyText(closure.value(QStringLiteral("difference_piasters"))
+                                                  .toInt()));
+        }
+        closeList->setText(lines.isEmpty()
+                               ? S("لم يُغلق يوم بعد.", "No day has been closed yet.")
+                               : lines.join(QStringLiteral("\n")));
+    };
+
+    QObject::connect(closeButton, &QPushButton::clicked, page,
+                     [dataDir, counted, closeNoteField, closeLine, loadClose, loadSummary]() {
+                         int piasters = 0;
+                         if (!piastersFromText(counted->text(), &piasters) || piasters < 0) {
+                             closeLine->setStyleSheet(QStringLiteral(
+                                 "color: #B4232F; background: transparent;"));
+                             setLeadText(closeLine,
+                                         S("المعدود مبلغ بالجنيه، ولا يكون سالبًا.",
+                                           "The counted amount is an amount in pounds, and not "
+                                           "negative."));
+                             return;
+                         }
+                         QJsonObject extra;
+                         extra.insert(QStringLiteral("counted_cash_piasters"), piasters);
+                         extra.insert(QStringLiteral("note"), closeNoteField->text().trimmed());
+                         QJsonObject reply;
+                         QString error;
+                         if (!serviceCall(dataDir, QStringLiteral("day_close_save"), extra,
+                                          &reply, &error)
+                             || reply.value(QStringLiteral("status")).toString()
+                                    != QLatin1String("ok")) {
+                             const QString reason = reply.value(QStringLiteral("reason")).toString();
+                             QString said = S("لم يُغلق اليوم: ", "The day was not closed: ");
+                             if (reason == QLatin1String("day-already-closed"))
+                                 said += S("هذا اليوم مُغلق بالفعل.", "this day is already closed.");
+                             else if (reason == QLatin1String("bad-counted-cash"))
+                                 said += S("المبلغ غير مقبول.", "that amount is not accepted.");
+                             else if (reason == QLatin1String("day-not-yet"))
+                                 said += S("هذا اليوم لم يأتِ بعد.", "that day has not happened yet.");
+                             else
+                                 said += reason.isEmpty() ? error : reason;
+                             closeLine->setStyleSheet(QStringLiteral(
+                                 "color: #B4232F; background: transparent;"));
+                             setLeadText(closeLine, said);
+                             return;
+                         }
+                         closeNoteField->clear();
+                         counted->clear();
+                         loadClose();
+                         loadSummary();
+                     });
+
     showExpense(QJsonObject(), false);
     panel->setVisible(false);
     find(QString());
     loadSummary();
+    loadClose();
     return page;
 }
 
@@ -12185,6 +13866,150 @@ QWidget *buildReports(const QFont &heading, const QFont &body, const QFont &smal
         buttons.append(button);
     }
     listLayout->addStretch(1);
+
+    // The file the shop hands its accountant, at the foot of the list: every
+    // movement in a period, one row each, in a spreadsheet Excel opens. The
+    // report above it answers a question on the screen; this is what leaves the
+    // shop, so it holds the movements themselves and not a summary of them.
+    auto *exportRule = new QFrame;
+    exportRule->setFrameShape(QFrame::HLine);
+    exportRule->setStyleSheet(QStringLiteral("color: %1; background: %1;").arg(kRule.name()));
+    exportRule->setFixedHeight(1);
+    listLayout->addWidget(exportRule);
+    listLayout->addWidget(makeLabel(S("تصدير للمحاسب", "For the accountant"), body, kInk));
+    auto *exportNote = makeLabel(
+        S("ملف واحد يفتح في إكسل: كل حركة في المدة، بتاريخها ومبلغها.",
+          "One file that opens in Excel: every movement in the period, with its date and its "
+          "money."),
+        small, kMuted);
+    exportNote->setWordWrap(true);
+    listLayout->addWidget(exportNote);
+    auto *exportFrom = formField(body, QStringLiteral("2026-12-01"));
+    exportFrom->setText(QDate(QDate::currentDate().year(), QDate::currentDate().month(), 1)
+                            .toString(Qt::ISODate));
+    auto *exportTo = formField(body, QStringLiteral("2026-12-18"));
+    exportTo->setText(QDate::currentDate().toString(Qt::ISODate));
+    // The two dates side by side: the column is 230 pixels wide, and a pair of
+    // stacked fields pushed the answer and the folder button off the bottom of a
+    // 768-tall screen.
+    auto *exportDates = new QWidget;
+    exportDates->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto *exportDatesLayout = new QHBoxLayout;
+    exportDatesLayout->setContentsMargins(0, 0, 0, 0);
+    exportDatesLayout->setSpacing(6);
+    exportDates->setLayout(exportDatesLayout);
+    auto dateColumn = [small](const QString &caption, QLineEdit *field) {
+        auto *box = new QWidget;
+        box->setStyleSheet(QStringLiteral("background: transparent;"));
+        auto *column = new QVBoxLayout;
+        column->setContentsMargins(0, 0, 0, 0);
+        column->setSpacing(1);
+        box->setLayout(column);
+        column->addWidget(makeLabel(caption, small, kMuted));
+        column->addWidget(field);
+        return box;
+    };
+    exportDatesLayout->addWidget(dateColumn(S("من", "From"), exportFrom), 1);
+    exportDatesLayout->addWidget(dateColumn(S("إلى", "To"), exportTo), 1);
+    listLayout->addWidget(exportDates);
+    auto *exportButton = new QPushButton(S("صدّر الملف", "Export the file"));
+    exportButton->setFont(body);
+    exportButton->setCursor(Qt::PointingHandCursor);
+    exportButton->setMinimumHeight(32);
+    exportButton->setStyleSheet(
+        QStringLiteral("QPushButton { background: %1; color: %2; border: 1px solid %1;"
+                       " border-radius: 8px; padding: 0 14px; font-weight: bold; }"
+                       "QPushButton:hover { background: #CBE95F; border-color: #CBE95F; }")
+            .arg(kPrimary.name(), kOnPrimary.name()));
+    listLayout->addWidget(exportButton);
+    auto *exportStatus = makeLabel(QString(), small, kMuted);
+    exportStatus->setWordWrap(true);
+    listLayout->addWidget(exportStatus);
+    // Where the file went, and a way to open that folder: a shop that has to
+    // hunt for its own export is a shop that stops exporting. The file lands in
+    // the program's own folder, the way a backup does, and the button opens it
+    // so it can be copied onto a flash drive or attached to a message.
+    auto *exportFolderButton = new QPushButton(S("افتح مجلد الملفات", "Open the folder"));
+    exportFolderButton->setFont(small);
+    exportFolderButton->setCursor(Qt::PointingHandCursor);
+    exportFolderButton->setMinimumHeight(26);
+    exportFolderButton->setVisible(false);
+    listLayout->addWidget(exportFolderButton);
+    auto *exportPath = makeLabel(QString(), small, kMuted);
+    exportPath->setLayoutDirection(Qt::LeftToRight);
+    exportPath->setAlignment(Qt::AlignLeft);
+    exportPath->setWordWrap(true);
+    listLayout->addWidget(exportPath);
+    QObject::connect(exportFolderButton, &QPushButton::clicked, page, [dataDir]() {
+        QDesktopServices::openUrl(
+            QUrl::fromLocalFile(QDir(dataDir).filePath(QStringLiteral("exports"))));
+    });
+
+    QObject::connect(exportButton, &QPushButton::clicked, page,
+                     [dataDir, exportFrom, exportTo, exportStatus, exportPath, exportFolderButton,
+                      page]() {
+                         const QString from = exportFrom->text().trimmed();
+                         const QString to = exportTo->text().trimmed();
+                         // One press, and the file is in the program's own folder
+                         // with the period in its name. No dialog to answer: a
+                         // shop exporting its month should not have to find a
+                         // folder first, and the button under the answer opens
+                         // the folder it landed in.
+                         const QString folder = QDir(dataDir).filePath(QStringLiteral("exports"));
+                         QDir().mkpath(folder);
+                         const QString path =
+                             QDir(folder).filePath(QStringLiteral("dawak-%1-%2.csv").arg(from, to));
+                         QJsonObject request;
+                         request.insert(QStringLiteral("from"), from);
+                         request.insert(QStringLiteral("to"), to);
+                         request.insert(QStringLiteral("path"), path);
+                         request.insert(QStringLiteral("lang"),
+                                        g_lang == Lang::Arabic ? QStringLiteral("ar")
+                                                               : QStringLiteral("en"));
+                         QJsonObject reply;
+                         QString error;
+                         if (!serviceCall(dataDir, QStringLiteral("accountant_export"), request,
+                                          &reply, &error)
+                             || reply.value(QStringLiteral("status")).toString()
+                                    != QLatin1String("ok")) {
+                             const QString reason = reply.value(QStringLiteral("reason")).toString();
+                             QString said = S("لم يُكتب الملف: ", "The file was not written: ");
+                             if (reason == QLatin1String("nothing-to-export"))
+                                 said += S("لا حركة في هذه المدة.", "nothing moved in that period.");
+                             else if (reason == QLatin1String("period-backwards"))
+                                 said += S("تاريخ البداية بعد تاريخ النهاية.",
+                                           "the start is after the end.");
+                             else if (reason == QLatin1String("bad-period"))
+                                 said += S("التاريخ يُكتب على شكل 2026-12-18.",
+                                           "a date is written as 2026-12-18.");
+                             else if (reason == QLatin1String("export-unwritable"))
+                                 said += S("تعذّر الحفظ في هذا المكان.",
+                                           "that place cannot be written to.");
+                             else
+                                 said += reason.isEmpty() ? error : reason;
+                             exportStatus->setStyleSheet(QStringLiteral(
+                                 "color: #B4232F; background: transparent;"));
+                             setLeadText(exportStatus, said);
+                             exportPath->clear();
+                             return;
+                         }
+                         const int rows = reply.value(QStringLiteral("rows")).toInt();
+                         exportStatus->setStyleSheet(QStringLiteral(
+                             "color: %1; background: transparent;").arg(kMuted.name()));
+                         setLeadText(exportStatus,
+                                     S("حُفظ الملف: %1 حركة، دخل %2 ج.م، خرج %3 ج.م.",
+                                       "The file is saved: %1 movements, %2 EGP in, %3 EGP out.")
+                                         .arg(rows)
+                                         .arg(moneyText(reply.value(QStringLiteral("in_piasters"))
+                                                            .toInt()),
+                                              moneyText(reply.value(QStringLiteral("out_piasters"))
+                                                            .toInt())));
+                         // The file's own name, not the whole path: the folder is
+                         // one button away and the path is longer than the column.
+                         exportPath->setText(
+                             QFileInfo(reply.value(QStringLiteral("path")).toString()).fileName());
+                         exportFolderButton->setVisible(true);
+                     });
 
     for (int index = 0; index < buttons.size(); ++index) {
         QObject::connect(buttons.at(index), &QPushButton::clicked, page, [=]() {
@@ -13363,7 +15188,11 @@ QWidget *buildHelp(const QFont &heading, const QFont &body, const QFont &small,
     auto third = card(S("من أين تبدأ", "First steps"));
     const QStringList order{
         S("١. ابدأ ببيانات الصيدلية في الإعدادات.", "1. The shop's details, in Settings."),
-        S("٢. ثم أدخل الأدوية وأسعارها.", "2. The medicine list and its prices."),
+        // Where the medicines actually come from: a file, imported on the
+        // Products page. "Enter the medicines" sent a new shop looking for a
+        // form to type twenty-five thousand rows into.
+        S("٢. ثم استورد قائمة الأدوية من ملف: الأدوية، ثم استيراد قائمة الأدوية.",
+          "2. Then import the medicine list from a file: Products, then Import the medicine list."),
         S("٣. ثم ابدأ البيع من شاشة البيع.", "3. Selling, from the selling screen.")};
     for (const QString &step : order)
         third.second->addWidget(makeLabel(step, small, kMuted));
@@ -13642,6 +15471,65 @@ bool waitForService(const QString &dataDir, int milliseconds)
     return false;
 }
 
+// Qt's own words, corrected.
+//
+// The file dialog's buttons and column names are not this program's words: Qt
+// draws them, and they come from Qt's own Arabic translation. That translation
+// has lines nobody writes - "الاسم الملف:" for "File name:" - and a shop that
+// has to read a dialog in broken Arabic is a shop that presses Cancel. This
+// translator is installed after Qt's, so the strings it knows win and everything
+// else falls through to Qt.
+class QtWordsCorrected : public QTranslator
+{
+public:
+    QString translate(const char *context, const char *sourceText, const char *disambiguation,
+                      int n) const override
+    {
+        Q_UNUSED(context)
+        Q_UNUSED(disambiguation)
+        Q_UNUSED(n)
+        const QString source = QString::fromUtf8(sourceText);
+        static const QHash<QString, QString> words{
+            {QStringLiteral("Save"), QStringLiteral("حفظ")},
+            {QStringLiteral("&Save"), QStringLiteral("&حفظ")},
+            {QStringLiteral("Cancel"), QStringLiteral("إلغاء")},
+            {QStringLiteral("&Cancel"), QStringLiteral("&إلغاء")},
+            {QStringLiteral("Open"), QStringLiteral("فتح")},
+            {QStringLiteral("&Open"), QStringLiteral("&فتح")},
+            {QStringLiteral("Look in:"), QStringLiteral("الموقع:")},
+            {QStringLiteral("File name:"), QStringLiteral("اسم الملف:")},
+            {QStringLiteral("Files of type:"), QStringLiteral("نوع الملف:")},
+            {QStringLiteral("File &name:"), QStringLiteral("اسم ال&ملف:")},
+            {QStringLiteral("Files of &type:"), QStringLiteral("&نوع الملف:")},
+            {QStringLiteral("&Look in:"), QStringLiteral("ال&موقع:")},
+            {QStringLiteral("Name"), QStringLiteral("الاسم")},
+            {QStringLiteral("Size"), QStringLiteral("الحجم")},
+            {QStringLiteral("Type"), QStringLiteral("النوع")},
+            {QStringLiteral("Date Modified"), QStringLiteral("تاريخ التعديل")},
+            {QStringLiteral("Back"), QStringLiteral("رجوع")},
+            {QStringLiteral("Forward"), QStringLiteral("تقدّم")},
+            {QStringLiteral("Parent Directory"), QStringLiteral("المجلد الأعلى")},
+            {QStringLiteral("Create New Folder"), QStringLiteral("مجلد جديد")},
+            {QStringLiteral("List View"), QStringLiteral("عرض قائمة")},
+            {QStringLiteral("Detail View"), QStringLiteral("عرض تفصيلي")},
+            {QStringLiteral("Computer"), QStringLiteral("جهاز الكمبيوتر")},
+            {QStringLiteral("All Files (*)"), QStringLiteral("كل الملفات (*)")},
+            {QStringLiteral("Remove"), QStringLiteral("إزالة")},
+            {QStringLiteral("Rename"), QStringLiteral("إعادة تسمية")},
+            {QStringLiteral("Delete"), QStringLiteral("حذف")},
+            {QStringLiteral("OK"), QStringLiteral("حسنًا")},
+            {QStringLiteral("&OK"), QStringLiteral("&حسنًا")},
+            {QStringLiteral("Yes"), QStringLiteral("نعم")},
+            {QStringLiteral("&Yes"), QStringLiteral("&نعم")},
+            {QStringLiteral("No"), QStringLiteral("لا")},
+            {QStringLiteral("&No"), QStringLiteral("&لا")},
+        };
+        const auto found = words.constFind(source);
+        return found == words.constEnd() ? QString() : found.value();
+    }
+    bool isEmpty() const override { return false; }
+};
+
 int main(int argc, char *argv[])
 {
     QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
@@ -13652,6 +15540,27 @@ int main(int argc, char *argv[])
     const QString langArg = argumentValue(argc, argv, QStringLiteral("--lang"), QStringLiteral("ar"));
     g_lang = (langArg == QLatin1String("en")) ? Lang::English : Lang::Arabic;
     app.setLayoutDirection(g_lang == Lang::Arabic ? Qt::RightToLeft : Qt::LeftToRight);
+    // Qt's own words - the Save and Cancel of a file dialog, the month names of
+    // its calendar - are not the program's words and are not written here. They
+    // come from Qt's Arabic translation when it is installed beside the program;
+    // without it those few buttons stay in English, which is what the dialog did
+    // before this line existed.
+    if (g_lang == Lang::Arabic) {
+        auto *qtTranslator = new QTranslator(&app);
+        const QStringList places{QLibraryInfo::location(QLibraryInfo::TranslationsPath),
+                                 QCoreApplication::applicationDirPath()
+                                     + QStringLiteral("/translations"),
+                                 QCoreApplication::applicationDirPath()};
+        for (const QString &place : places) {
+            if (qtTranslator->load(QStringLiteral("qt_ar"), place)) {
+                app.installTranslator(qtTranslator);
+                break;
+            }
+        }
+        // Installed after Qt's own, so the lines corrected here are the ones the
+        // dialog draws and the rest still comes from Qt.
+        app.installTranslator(new QtWordsCorrected);
+    }
     // A container's border and background are meant for the container, not for
     // every label inside it. Qt cascades a widget's stylesheet to its children,
     // so without this rule each label draws its own frame.
@@ -13967,7 +15876,13 @@ int main(int argc, char *argv[])
     // inches away said the whole name.
     brandName->setWordWrap(true);
     brandName->setMinimumWidth(0);
-    brandName->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    // The name's own height comes from its glyph box, in whichever language it
+    // is written. With the vertical policy left to the label, the row was given
+    // less height than the letters needed and the overflow went upwards: the
+    // top of the name was cut off by the window's edge while the dot beside it
+    // sat whole.
+    brandName->setMinimumHeight(brandName->fontMetrics().height() + 2);
+    brandName->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::MinimumExpanding);
     // The name takes every pixel the row has. The stretch that used to sit after
     // the dot was splitting the row with the label, so the name was given half
     // the sidebar and lost its last letter - in English only, because the same
@@ -14235,8 +16150,24 @@ int main(int argc, char *argv[])
             page = buildCustomers(heading, body, small, dataDir, handshake);
         else if (QString::fromLatin1(section.id) == QLatin1String("documents"))
             page = buildDocumentDesigner(heading, body, small, dataDir);
-        else if (QString::fromLatin1(section.id) == QLatin1String("settings"))
-            page = buildSettings(heading, body, small, dataDir, brandName, isOwner, requireStaffSignIn);
+        else if (QString::fromLatin1(section.id) == QLatin1String("settings")) {
+            // The shop's details and the backup card together are taller than a
+            // short window. The page scrolls, the way the dashboard does, rather
+            // than squeezing one card's fields into the next card's row: a
+            // squeezed page draws its checkbox on top of the field above it.
+            auto *area = new QScrollArea;
+            area->setWidgetResizable(true);
+            area->setFrameShape(QFrame::NoFrame);
+            area->setStyleSheet(QStringLiteral(
+                "QScrollArea { background: %1; border: none; }"
+                "QScrollArea > QWidget > QWidget { background: %1; }").arg(kPaper.name()));
+            QWidget *settingsPage =
+                buildSettings(heading, body, small, dataDir, brandName, isOwner, requireStaffSignIn);
+            settingsPage->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+            area->setWidget(settingsPage);
+            area->installEventFilter(new FitPageToViewport(area, settingsPage));
+            page = area;
+        }
         else if (QString::fromLatin1(section.id) == QLatin1String("products"))
             page = buildProducts(heading, body, small, dataDir, handshake);
         else if (QString::fromLatin1(section.id) == QLatin1String("suppliers"))
@@ -14409,8 +16340,19 @@ int main(int argc, char *argv[])
     // The window keeps its data process alive. Every few seconds it asks the
     // service whether it is still there; if it is not, it starts it again, and if
     // it cannot, the strip above the pages says so in plain words.
-    auto watchData = [&dataDir, &dataProcess, &startedDataHere, dataBanner, bannerLabel]() {
+    // The strip's state is written to the log when it changes, and only then: a
+    // shop that calls for help can say when the program stopped saving, and the
+    // test that proves the strip works reads the same two lines.
+    bool stripShown = false;
+    auto watchData = [&dataDir, &dataProcess, &startedDataHere, dataBanner, bannerLabel,
+                      &stripShown]() {
         if (handshakeWithService(dataDir).ok) {
+            if (stripShown) {
+                stripShown = false;
+                preview::setServiceState(true);
+                appendLog(QStringLiteral("dawak_gui"),
+                          QStringLiteral("data service answered: the strip is hidden"));
+            }
             dataBanner->hide();
             return;
         }
@@ -14418,6 +16360,12 @@ int main(int argc, char *argv[])
             QString startError;
             startedDataHere = startDataProcess(dataDir, &dataProcess, &startError);
             if (startedDataHere && waitForService(dataDir, 4000) && handshakeWithService(dataDir).ok) {
+                if (stripShown) {
+                    stripShown = false;
+                    preview::setServiceState(true);
+                    appendLog(QStringLiteral("dawak_gui"),
+                              QStringLiteral("data service answered: the strip is hidden"));
+                }
                 dataBanner->hide();
                 appendLog(QStringLiteral("dawak_gui"), QStringLiteral("data service started again"));
                 return;
@@ -14428,6 +16376,12 @@ int main(int argc, char *argv[])
             "وإن تكرر ذلك أرسل ملف السجل إلى الدعم الفني.",
             "Your data is not being saved now: the data service cannot be reached. Close DAWAK and "
             "open it again, and if it keeps happening send the log file to whoever supports you."));
+        if (!stripShown) {
+            stripShown = true;
+            preview::setServiceState(false);
+            appendLog(QStringLiteral("dawak_gui"),
+                      QStringLiteral("data service unreachable: the strip is shown"));
+        }
         dataBanner->show();
     };
     auto *dataWatch = new QTimer(&app);

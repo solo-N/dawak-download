@@ -167,6 +167,15 @@ if(BUILD_TESTING)
     set_tests_properties(targets.gui_starts PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1")
 
+    # The strip that says the data is not being saved, proved by taking the data
+    # process away and giving it back. It needs a screen and a mouse, so it
+    # skips itself on a machine without them.
+    add_test(NAME gui.offline_strip
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui/offline_strip.sh
+                     ${CMAKE_CURRENT_BINARY_DIR}
+                     ${CMAKE_CURRENT_BINARY_DIR}/offline-strip)
+    set_tests_properties(gui.offline_strip PROPERTIES TIMEOUT 120)
+
     add_test(NAME targets.data_starts
              COMMAND ${CMAKE_COMMAND}
                      -DEXE=$<TARGET_FILE:dawak_data>
@@ -316,6 +325,90 @@ if(BUILD_TESTING)
                      --service $<TARGET_FILE:dawak_data>
                      --work ${CMAKE_CURRENT_BINARY_DIR}/service-settings)
     set_tests_properties(service.settings PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    add_executable(export_test tests/integration/export_test.cpp)
+    target_include_directories(export_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(export_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(export_test)
+    add_test(NAME service.export
+             COMMAND export_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-export)
+    set_tests_properties(service.export PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    add_executable(dayclose_test tests/integration/dayclose_test.cpp)
+    target_include_directories(dayclose_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(dayclose_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(dayclose_test)
+    add_test(NAME service.dayclose
+             COMMAND dayclose_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-dayclose)
+    set_tests_properties(service.dayclose PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    add_executable(supplier_balance_test tests/integration/supplier_balance_test.cpp)
+    target_include_directories(supplier_balance_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(supplier_balance_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(supplier_balance_test)
+    add_test(NAME service.supplierbalance
+             COMMAND supplier_balance_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-supplierbalance)
+    set_tests_properties(service.supplierbalance PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    add_executable(customer_credit_test tests/integration/customer_credit_test.cpp)
+    target_include_directories(customer_credit_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(customer_credit_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(customer_credit_test)
+    add_test(NAME service.customercredit
+             COMMAND customer_credit_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-customercredit)
+    set_tests_properties(service.customercredit PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    add_executable(purchase_return_test tests/integration/purchase_return_test.cpp)
+    target_include_directories(purchase_return_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(purchase_return_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(purchase_return_test)
+    add_test(NAME service.purchasereturn
+             COMMAND purchase_return_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-purchasereturn)
+    set_tests_properties(service.purchasereturn PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    add_executable(stock_take_test tests/integration/stock_take_test.cpp)
+    target_include_directories(stock_take_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(stock_take_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(stock_take_test)
+    add_test(NAME service.stocktake
+             COMMAND stock_take_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-stocktake)
+    set_tests_properties(service.stocktake PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    add_executable(backup_test tests/integration/backup_test.cpp)
+    target_include_directories(backup_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(backup_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(backup_test)
+    add_test(NAME service.backup
+             COMMAND backup_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-backup)
+    set_tests_properties(service.backup PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
         TIMEOUT 180)
 

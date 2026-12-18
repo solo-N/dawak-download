@@ -38,6 +38,8 @@
 #include <QDate>
 #include <QMap>
 #include <QPasswordDigestor>
+#include <QSet>
+#include <QPair>
 #include <QUuid>
 #include <QStringList>
 #include <QTextStream>
@@ -46,12 +48,13 @@
 
 #include "dawak/shared/cards.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <utility>
 
 namespace {
 
-constexpr int kSchemaVersion = 21;
+constexpr int kSchemaVersion = 26;
 QString g_signedInStaff;
 constexpr int kTokenTimeoutMs = 5000;
 
@@ -111,6 +114,46 @@ QString ensureToken()
 }
 
 // The writable connection lives here and nowhere else.
+// What a database file holds, counted on its own read-only connection. A backup
+// is only worth carrying off the machine if the shop's books are inside it, and
+// a restore is only safe if the file it came from can be read at all.
+QJsonObject databaseCounts(const QString &path)
+{
+    QJsonObject counts;
+    const QString name = QStringLiteral("dawak-counts");
+    {
+        QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
+        probe.setDatabaseName(path);
+        probe.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+        if (!probe.open()) {
+            return counts;
+        }
+        QSqlQuery q(probe);
+        const char *tables[] = {"medicines", "sales", "sale_lines"};
+        for (const char *table : tables) {
+            if (q.exec(QStringLiteral("SELECT count(*) FROM %1").arg(QLatin1String(table)))
+                && q.next()) {
+                counts.insert(QLatin1String(table), q.value(0).toInt());
+            }
+        }
+        probe.close();
+    }
+    QSqlDatabase::removeDatabase(name);
+    return counts;
+}
+
+// The folder backups go to when the shop does not name one: inside its own data
+// folder, so a backup travels with the machine's data and never lands somewhere
+// the program cannot find again.
+QString backupFolder(const QJsonObject &request)
+{
+    const QString asked = request.value(QStringLiteral("folder")).toString().trimmed();
+    if (!asked.isEmpty()) {
+        return asked;
+    }
+    return QDir(g_dataDir).filePath(QStringLiteral("backups"));
+}
+
 bool openDatabase()
 {
     const QString path = QDir(g_dataDir).filePath(QStringLiteral("dawak.db"));
@@ -1015,6 +1058,171 @@ bool openDatabase()
                                       "VALUES(20, '%1')")
                            .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
 
+    // Migration 21: the end of a working day.
+    //
+    // A close is a fact about a day that does not change afterwards: what the
+    // program worked out should be in the drawer, what the shop counted, and the
+    // difference between them. The expected figure is stored rather than
+    // recomputed, because a sale voided the next morning must not rewrite what
+    // the shop signed off the night before. One row per day, and a second close
+    // of the same day is refused.
+    QSqlQuery dayClosures(db);
+    if (!dayClosures.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS day_closures ("
+            " day TEXT PRIMARY KEY,"
+            " expected_cash_piasters INTEGER NOT NULL,"
+            " counted_cash_piasters INTEGER NOT NULL,"
+            " difference_piasters INTEGER NOT NULL,"
+            " note TEXT NOT NULL DEFAULT '',"
+            " closed_at TEXT NOT NULL,"
+            " staff_id TEXT NOT NULL DEFAULT '',"
+            " staff_name TEXT NOT NULL DEFAULT '')"))) {
+        logLine(QStringLiteral("FATAL day_closures table: %1").arg(dayClosures.lastError().text()));
+        return false;
+    }
+    // A stock take: what the program had, what the shop counted, and the
+    // difference between them.
+    //
+    // The shelf is the lots, and a count is the only way to find out whether the
+    // lots match the shelf. Each line stores the system quantity as it stood at
+    // the moment of the count, so a take read back months later still says what
+    // it was compared against. A take with no counted line is refused: a record
+    // of having counted nothing is not a count.
+    QSqlQuery stockTakes(db);
+    if (!stockTakes.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS stock_takes ("
+            " take_id TEXT PRIMARY KEY,"
+            " taken_at TEXT NOT NULL,"
+            " note TEXT NOT NULL DEFAULT '',"
+            " staff_id TEXT NOT NULL DEFAULT '',"
+            " staff_name TEXT NOT NULL DEFAULT '',"
+            " line_count INTEGER NOT NULL,"
+            " difference_units INTEGER NOT NULL)"))) {
+        logLine(QStringLiteral("FATAL stock_takes table: %1").arg(stockTakes.lastError().text()));
+        return false;
+    }
+    QSqlQuery stockTakeLines(db);
+    if (!stockTakeLines.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS stock_take_lines ("
+            " take_id TEXT NOT NULL,"
+            " medicine_id TEXT NOT NULL,"
+            " system_quantity INTEGER NOT NULL,"
+            " counted_quantity INTEGER NOT NULL,"
+            " difference_units INTEGER NOT NULL,"
+            " note TEXT NOT NULL DEFAULT '',"
+            " PRIMARY KEY (take_id, medicine_id))"))) {
+        logLine(QStringLiteral("FATAL stock_take_lines table: %1")
+                    .arg(stockTakeLines.lastError().text()));
+        return false;
+    }
+    // Returning goods to a supplier: the other way stock leaves the shop.
+    //
+    // A return is written against the purchase the goods came in on, because
+    // that is what says which boxes to take them out of and what they cost. It
+    // carries its own value, taken from the cost the boxes arrived at, and a
+    // line whose cost nobody recorded leaves the return's value unrecorded
+    // rather than turning it into a zero the shop would read as free.
+    QSqlQuery purchaseReturns(db);
+    if (!purchaseReturns.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS purchase_returns ("
+            " return_id TEXT PRIMARY KEY,"
+            " purchase_id TEXT NOT NULL,"
+            " supplier_id TEXT NOT NULL,"
+            " created_at TEXT NOT NULL,"
+            " total_piasters INTEGER,"
+            " note TEXT NOT NULL DEFAULT '',"
+            " staff_id TEXT NOT NULL DEFAULT '',"
+            " staff_name TEXT NOT NULL DEFAULT '')"))) {
+        logLine(QStringLiteral("FATAL purchase_returns table: %1")
+                    .arg(purchaseReturns.lastError().text()));
+        return false;
+    }
+    purchaseReturns.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_returns_purchase "
+                                        "ON purchase_returns(purchase_id)"));
+    QSqlQuery purchaseReturnLines(db);
+    if (!purchaseReturnLines.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS purchase_return_lines ("
+            " return_id TEXT NOT NULL,"
+            " line_no INTEGER NOT NULL,"
+            " medicine_id TEXT NOT NULL,"
+            " lot_id TEXT NOT NULL DEFAULT '',"
+            " quantity INTEGER NOT NULL,"
+            " unit_cost_piasters INTEGER,"
+            " PRIMARY KEY (return_id, line_no))"))) {
+        logLine(QStringLiteral("FATAL purchase_return_lines table: %1")
+                    .arg(purchaseReturnLines.lastError().text()));
+        return false;
+    }
+    // What a customer owes the shop, and what they have paid off it.
+    //
+    // A regular takes medicine now and pays at the end of the month. That is a
+    // charge on their account; when they pay, that is a payment against it. Both
+    // are rows here, in the order they happened, because a balance alone cannot
+    // answer "why is it this number" - and the shop will ask.
+    QSqlQuery customerLedger(db);
+    if (!customerLedger.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS customer_ledger ("
+            " entry_id TEXT PRIMARY KEY,"
+            " customer_id TEXT NOT NULL,"
+            " kind TEXT NOT NULL,"
+            " amount_piasters INTEGER NOT NULL,"
+            " at TEXT NOT NULL,"
+            " note TEXT NOT NULL DEFAULT '',"
+            " staff_id TEXT NOT NULL DEFAULT '',"
+            " staff_name TEXT NOT NULL DEFAULT '')"))) {
+        logLine(QStringLiteral("FATAL customer_ledger table: %1")
+                    .arg(customerLedger.lastError().text()));
+        return false;
+    }
+    customerLedger.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_ledger_customer "
+                                       "ON customer_ledger(customer_id)"));
+    // Money paid to a supplier after the goods arrived.
+    //
+    // A purchase received on account is a debt, and paying it weeks later is
+    // the ordinary way a pharmacy settles up. The payment is its own row so the
+    // balance can be read as purchases less returns less what was paid, rather
+    // than one figure nobody can take apart.
+    QSqlQuery supplierPayments(db);
+    if (!supplierPayments.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS supplier_payments ("
+            " payment_id TEXT PRIMARY KEY,"
+            " supplier_id TEXT NOT NULL,"
+            " amount_piasters INTEGER NOT NULL,"
+            " paid_at TEXT NOT NULL,"
+            " note TEXT NOT NULL DEFAULT '',"
+            " staff_id TEXT NOT NULL DEFAULT '',"
+            " staff_name TEXT NOT NULL DEFAULT '')"))) {
+        logLine(QStringLiteral("FATAL supplier_payments table: %1")
+                    .arg(supplierPayments.lastError().text()));
+        return false;
+    }
+    supplierPayments.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_supplier_payments "
+                                         "ON supplier_payments(supplier_id)"));
+    QSqlQuery versionTwentyFive(db);
+    versionTwentyFive.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+                                          "VALUES(25, '%1')")
+                               .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
+    QSqlQuery versionTwentyFour(db);
+    versionTwentyFour.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+                                          "VALUES(24, '%1')")
+                               .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
+    QSqlQuery versionTwentyThree(db);
+    versionTwentyThree.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+                                           "VALUES(23, '%1')")
+                                .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
+    QSqlQuery versionTwentyTwo(db);
+    versionTwentyTwo.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+                                         "VALUES(22, '%1')")
+                              .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
+    QSqlQuery versionTwentyOne(db);
+    versionTwentyOne.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+                                         "VALUES(21, '%1')")
+                              .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
 
 
     QSqlQuery versionFifteen(db);
@@ -1488,6 +1696,264 @@ QJsonObject returnSale(QSqlDatabase &db, const QString &saleId, const QJsonArray
 // One customer, as the shop sees them: the name they gave, the phone they call
 // on, where a delivery goes, and what they have bought so far. The totals leave
 // out voided sales, because a voided sale is not a purchase.
+// --- The customer's account ------------------------------------------------
+//
+// A charge is goods taken on account; a payment is money handed over against
+// them. The balance is the charges less the payments, and it is worked out from
+// the rows every time rather than kept as a running total, so a balance can
+// always be explained by the entries that make it.
+
+int customerBalance(QSqlDatabase &db, const QString &customerId)
+{
+    QSqlQuery query(db);
+    query.prepare(QStringLiteral(
+        "SELECT COALESCE(SUM(CASE WHEN kind = 'charge' THEN amount_piasters"
+        " ELSE -amount_piasters END), 0) FROM customer_ledger WHERE customer_id = ?"));
+    query.addBindValue(customerId);
+    if (query.exec() && query.next())
+        return query.value(0).toInt();
+    return 0;
+}
+
+QJsonArray customerLedgerEntries(QSqlDatabase &db, const QString &customerId, int limit)
+{
+    QJsonArray entries;
+    QSqlQuery rows(db);
+    rows.prepare(QStringLiteral(
+        "SELECT entry_id, kind, amount_piasters, at, note, staff_name FROM customer_ledger"
+        " WHERE customer_id = ? ORDER BY at DESC, rowid DESC LIMIT ?"));
+    rows.addBindValue(customerId);
+    rows.addBindValue(limit);
+    if (rows.exec()) {
+        while (rows.next()) {
+            QJsonObject entry;
+            entry.insert(QStringLiteral("entry_id"), rows.value(0).toString());
+            entry.insert(QStringLiteral("kind"), rows.value(1).toString());
+            entry.insert(QStringLiteral("amount_piasters"), rows.value(2).toInt());
+            entry.insert(QStringLiteral("at"), rows.value(3).toString());
+            entry.insert(QStringLiteral("note"), rows.value(4).toString());
+            entry.insert(QStringLiteral("staff_name"), rows.value(5).toString());
+            entries.append(entry);
+        }
+    }
+    return entries;
+}
+
+QJsonObject saveCustomerEntry(QSqlDatabase &db, const QJsonObject &in, QString *error)
+{
+    const QString customerId = in.value(QStringLiteral("customer_id")).toString().trimmed();
+    QSqlQuery customer(db);
+    customer.prepare(QStringLiteral("SELECT name FROM customers WHERE customer_id = ?"));
+    customer.addBindValue(customerId);
+    if (customerId.isEmpty() || !customer.exec() || !customer.next()) {
+        *error = QStringLiteral("unknown-customer:%1").arg(customerId);
+        return {};
+    }
+    const QString kind = in.value(QStringLiteral("kind")).toString().trimmed();
+    if (kind != QLatin1String("charge") && kind != QLatin1String("payment")) {
+        *error = QStringLiteral("ledger-kind-bad:%1").arg(kind);
+        return {};
+    }
+    const QJsonValue amountValue = in.value(QStringLiteral("amount_piasters"));
+    bool amountOk = false;
+    const int amount = amountValue.isDouble() ? amountValue.toInt()
+                                              : amountValue.toString().trimmed().toInt(&amountOk);
+    if (!amountValue.isDouble() && !amountOk) {
+        *error = QStringLiteral("ledger-amount-bad");
+        return {};
+    }
+    if (amount < 1 || amount > 100000000) {
+        *error = QStringLiteral("ledger-amount-bad:%1").arg(amount);
+        return {};
+    }
+    // Paying more than is owed would leave the shop holding the customer's
+    // money as a negative debt, which is not a thing this page can mean.
+    if (kind == QLatin1String("payment")) {
+        const int owed = customerBalance(db, customerId);
+        if (amount > owed) {
+            *error = QStringLiteral("ledger-payment-too-much:%1:%2").arg(amount).arg(owed);
+            return {};
+        }
+    }
+    QString note = in.value(QStringLiteral("note")).toString().trimmed();
+    if (note.isNull())
+        note = QStringLiteral("");
+    QString staffId = in.value(QStringLiteral("staff_id")).toString();
+    QString staffName = in.value(QStringLiteral("staff_name")).toString().trimmed();
+    if (staffId.isNull())
+        staffId = QStringLiteral("");
+    if (staffName.isNull())
+        staffName = QStringLiteral("");
+    if (staffName.isEmpty() && !staffId.isEmpty()) {
+        QSqlQuery person(db);
+        person.prepare(QStringLiteral("SELECT name FROM staff WHERE staff_id = ?"));
+        person.addBindValue(staffId);
+        if (person.exec() && person.next())
+            staffName = person.value(0).toString();
+    }
+    const QString entryId = QStringLiteral("led-%1")
+                                .arg(QUuid::createUuid().toString(QUuid::Id128).left(16));
+    QSqlQuery insert(db);
+    insert.prepare(QStringLiteral(
+        "INSERT INTO customer_ledger (entry_id, customer_id, kind, amount_piasters, at, note,"
+        " staff_id, staff_name) VALUES (?,?,?,?,?,?,?,?)"));
+    insert.addBindValue(entryId);
+    insert.addBindValue(customerId);
+    insert.addBindValue(kind);
+    insert.addBindValue(amount);
+    insert.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODate));
+    insert.addBindValue(note);
+    insert.addBindValue(staffId);
+    insert.addBindValue(staffName);
+    if (!insert.exec()) {
+        *error = QStringLiteral("ledger-failed:%1").arg(insert.lastError().text());
+        return {};
+    }
+    QJsonObject written;
+    written.insert(QStringLiteral("entry_id"), entryId);
+    written.insert(QStringLiteral("customer_id"), customerId);
+    written.insert(QStringLiteral("customer_name"), customer.value(0).toString());
+    written.insert(QStringLiteral("kind"), kind);
+    written.insert(QStringLiteral("amount_piasters"), amount);
+    written.insert(QStringLiteral("owed_piasters"), customerBalance(db, customerId));
+    logLine(QStringLiteral("customer account %1 %2 piastres, balance now %3")
+                .arg(kind)
+                .arg(amount)
+                .arg(written.value(QStringLiteral("owed_piasters")).toInt()));
+    return written;
+}
+
+// --- What the shop owes a supplier ---------------------------------------
+//
+// The debt is the opening balance the supplier came with, plus every received
+// order that was not paid for at the door, less what was returned against those
+// orders, less what has been paid since. Each part is a separate figure so the
+// balance can be explained, and a return whose value nobody recorded reduces
+// nothing: an unpriced return is not a discount.
+
+struct SupplierAccount
+{
+    int opening = 0;
+    int purchased = 0;
+    int unpaid = 0;
+    int returned = 0;
+    int paid = 0;
+};
+
+SupplierAccount supplierAccount(QSqlDatabase &db, const QString &supplierId)
+{
+    SupplierAccount account;
+    QSqlQuery supplier(db);
+    supplier.prepare(QStringLiteral("SELECT opening_balance_piasters FROM suppliers"
+                                    " WHERE supplier_id = ?"));
+    supplier.addBindValue(supplierId);
+    if (supplier.exec() && supplier.next())
+        account.opening = supplier.value(0).toInt();
+    QSqlQuery purchases(db);
+    purchases.prepare(QStringLiteral(
+        "SELECT COALESCE(SUM(total_piasters), 0),"
+        " COALESCE(SUM(total_piasters - paid_piasters), 0)"
+        " FROM purchase_orders WHERE supplier_id = ? AND status = 'received'"));
+    purchases.addBindValue(supplierId);
+    if (purchases.exec() && purchases.next()) {
+        account.purchased = purchases.value(0).toInt();
+        account.unpaid = purchases.value(1).toInt();
+    }
+    QSqlQuery returns(db);
+    returns.prepare(QStringLiteral(
+        "SELECT COALESCE(SUM(total_piasters), 0) FROM purchase_returns"
+        " WHERE supplier_id = ? AND total_piasters IS NOT NULL"));
+    returns.addBindValue(supplierId);
+    if (returns.exec() && returns.next())
+        account.returned = returns.value(0).toInt();
+    QSqlQuery payments(db);
+    payments.prepare(QStringLiteral("SELECT COALESCE(SUM(amount_piasters), 0)"
+                                    " FROM supplier_payments WHERE supplier_id = ?"));
+    payments.addBindValue(supplierId);
+    if (payments.exec() && payments.next())
+        account.paid = payments.value(0).toInt();
+    return account;
+}
+
+int supplierOwed(QSqlDatabase &db, const QString &supplierId)
+{
+    const SupplierAccount account = supplierAccount(db, supplierId);
+    return account.opening + account.unpaid - account.returned - account.paid;
+}
+
+QJsonObject saveSupplierPayment(QSqlDatabase &db, const QJsonObject &in, QString *error)
+{
+    const QString supplierId = in.value(QStringLiteral("supplier_id")).toString().trimmed();
+    QSqlQuery supplier(db);
+    supplier.prepare(QStringLiteral("SELECT name FROM suppliers WHERE supplier_id = ?"));
+    supplier.addBindValue(supplierId);
+    if (supplierId.isEmpty() || !supplier.exec() || !supplier.next()) {
+        *error = QStringLiteral("unknown-supplier:%1").arg(supplierId);
+        return {};
+    }
+    const QJsonValue amountValue = in.value(QStringLiteral("amount_piasters"));
+    bool amountOk = false;
+    const int amount = amountValue.isDouble() ? amountValue.toInt()
+                                              : amountValue.toString().trimmed().toInt(&amountOk);
+    if (!amountValue.isDouble() && !amountOk) {
+        *error = QStringLiteral("supplier-payment-bad");
+        return {};
+    }
+    if (amount < 1 || amount > 100000000) {
+        *error = QStringLiteral("supplier-payment-bad:%1").arg(amount);
+        return {};
+    }
+    const int owed = supplierOwed(db, supplierId);
+    if (amount > owed) {
+        *error = QStringLiteral("supplier-payment-too-much:%1:%2").arg(amount).arg(owed);
+        return {};
+    }
+    QString note = in.value(QStringLiteral("note")).toString().trimmed();
+    if (note.isNull())
+        note = QStringLiteral("");
+    QString staffId = in.value(QStringLiteral("staff_id")).toString();
+    QString staffName = in.value(QStringLiteral("staff_name")).toString().trimmed();
+    if (staffId.isNull())
+        staffId = QStringLiteral("");
+    if (staffName.isNull())
+        staffName = QStringLiteral("");
+    if (staffName.isEmpty() && !staffId.isEmpty()) {
+        QSqlQuery person(db);
+        person.prepare(QStringLiteral("SELECT name FROM staff WHERE staff_id = ?"));
+        person.addBindValue(staffId);
+        if (person.exec() && person.next())
+            staffName = person.value(0).toString();
+    }
+    const QString paymentId = QStringLiteral("supay-%1")
+                                  .arg(QUuid::createUuid().toString(QUuid::Id128).left(16));
+    QSqlQuery insert(db);
+    insert.prepare(QStringLiteral(
+        "INSERT INTO supplier_payments (payment_id, supplier_id, amount_piasters, paid_at, note,"
+        " staff_id, staff_name) VALUES (?,?,?,?,?,?,?)"));
+    insert.addBindValue(paymentId);
+    insert.addBindValue(supplierId);
+    insert.addBindValue(amount);
+    insert.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODate));
+    insert.addBindValue(note);
+    insert.addBindValue(staffId);
+    insert.addBindValue(staffName);
+    if (!insert.exec()) {
+        *error = QStringLiteral("supplier-payment-failed:%1").arg(insert.lastError().text());
+        return {};
+    }
+    QJsonObject written;
+    written.insert(QStringLiteral("payment_id"), paymentId);
+    written.insert(QStringLiteral("supplier_id"), supplierId);
+    written.insert(QStringLiteral("supplier_name"), supplier.value(0).toString());
+    written.insert(QStringLiteral("amount_piasters"), amount);
+    written.insert(QStringLiteral("owed_piasters"), supplierOwed(db, supplierId));
+    logLine(QStringLiteral("supplier payment %1 piasters to %2, balance now %3")
+                .arg(amount)
+                .arg(supplierId)
+                .arg(written.value(QStringLiteral("owed_piasters")).toInt()));
+    return written;
+}
+
 QJsonObject customerDocument(QSqlDatabase &db, const QString &customerId)
 {
     QSqlQuery query(db);
@@ -1513,6 +1979,10 @@ QJsonObject customerDocument(QSqlDatabase &db, const QString &customerId)
         customer.insert(QStringLiteral("sale_count"), totals.value(0).toInt());
         customer.insert(QStringLiteral("purchased_piasters"), totals.value(1).toInt());
     }
+    // What is on the account, and the entries that make it: a balance with no
+    // history is a number the shop cannot argue with or explain.
+    customer.insert(QStringLiteral("owed_piasters"), customerBalance(db, customerId));
+    customer.insert(QStringLiteral("ledger"), customerLedgerEntries(db, customerId, 50));
     return customer;
 }
 
@@ -2061,6 +2531,560 @@ QString expenseCategory(const QString &raw)
         || category == QLatin1String("electricity") || category == QLatin1String("other"))
         return category;
     return QString();
+}
+
+QJsonObject financeSummary(QSqlDatabase &db, const QString &day, QString *error);
+
+// One field of a spreadsheet cell. Everything is quoted, and a quote inside is
+// doubled, so a note that happens to hold a comma or a quote cannot move the
+// columns of the file the accountant opens.
+QString csvField(const QString &text)
+{
+    QString escaped = text;
+    escaped.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+    return QLatin1Char('"') + escaped + QLatin1Char('"');
+}
+
+// Money for a spreadsheet: pounds and piasters, never grouped. moneyText groups
+// its thousands for the eye, and a grouped figure in a CSV is text to Excel and
+// cannot be added up.
+QString csvMoney(int piasters)
+{
+    return QString::number(piasters / 100.0, 'f', 2);
+}
+
+// --- Stock take -----------------------------------------------------------
+//
+// The shelf is the lots, and a count is the only way to find out whether the
+// lots match the shelf. A take stores, for each medicine counted, what the
+// program had at that moment and what the shop counted, and it applies the
+// difference to the lots in the same breath: a shortage comes off the
+// nearest-expiry boxes first, the same order the till sells in, and a surplus
+// goes on as a lot with no date. A box nobody has seen gets no invented expiry
+// date; the take's own note says where the units came from.
+
+const char *const kTakeColumns = " take_id, taken_at, note, staff_name, line_count, difference_units";
+
+QJsonObject takeRow(const QSqlQuery &row)
+{
+    QJsonObject take;
+    take.insert(QStringLiteral("take_id"), row.value(0).toString());
+    take.insert(QStringLiteral("taken_at"), row.value(1).toString());
+    take.insert(QStringLiteral("note"), row.value(2).toString());
+    take.insert(QStringLiteral("staff_name"), row.value(3).toString());
+    take.insert(QStringLiteral("line_count"), row.value(4).toInt());
+    take.insert(QStringLiteral("difference_units"), row.value(5).toInt());
+    return take;
+}
+
+int systemQuantity(QSqlDatabase &db, const QString &medicineId)
+{
+    QSqlQuery query(db);
+    query.prepare(QStringLiteral("SELECT COALESCE(SUM(quantity), 0) FROM stock_lots"
+                                 " WHERE medicine_id = ?"));
+    query.addBindValue(medicineId);
+    if (query.exec() && query.next())
+        return query.value(0).toInt();
+    return 0;
+}
+
+QString takeLineName(QSqlDatabase &db, const QString &medicineId)
+{
+    QSqlQuery medicine(db);
+    medicine.prepare(QStringLiteral("SELECT name_ar FROM medicines WHERE catalogue_id = ?"));
+    medicine.addBindValue(medicineId);
+    if (medicine.exec() && medicine.next())
+        return medicine.value(0).toString();
+    return QString();
+}
+
+QJsonArray takeLines(QSqlDatabase &db, const QString &takeId, int limit, bool *truncated)
+{
+    QJsonArray lines;
+    QSqlQuery rows(db);
+    rows.prepare(QStringLiteral(
+        "SELECT l.medicine_id, l.system_quantity, l.counted_quantity, l.difference_units,"
+        " l.note, m.name_ar FROM stock_take_lines l"
+        " LEFT JOIN medicines m ON m.catalogue_id = l.medicine_id"
+        " WHERE l.take_id = ? ORDER BY m.name_ar LIMIT ?"));
+    rows.addBindValue(takeId);
+    rows.addBindValue(limit + 1);
+    if (rows.exec()) {
+        while (rows.next()) {
+            if (lines.size() >= limit) {
+                if (truncated)
+                    *truncated = true;
+                break;
+            }
+            QJsonObject line;
+            line.insert(QStringLiteral("medicine_id"), rows.value(0).toString());
+            line.insert(QStringLiteral("system_quantity"), rows.value(1).toInt());
+            line.insert(QStringLiteral("counted_quantity"), rows.value(2).toInt());
+            line.insert(QStringLiteral("difference_units"), rows.value(3).toInt());
+            line.insert(QStringLiteral("note"), rows.value(4).toString());
+            line.insert(QStringLiteral("name"), rows.value(5).toString());
+            lines.append(line);
+        }
+    }
+    return lines;
+}
+
+QJsonObject takeWithLines(QSqlDatabase &db, const QString &takeId, int limit)
+{
+    QSqlQuery row(db);
+    row.prepare(QStringLiteral("SELECT%1 FROM stock_takes WHERE take_id = ?")
+                    .arg(QLatin1String(kTakeColumns)));
+    row.addBindValue(takeId);
+    if (!row.exec() || !row.next())
+        return QJsonObject();
+    QJsonObject take = takeRow(row);
+    bool truncated = false;
+    take.insert(QStringLiteral("lines"), takeLines(db, takeId, limit, &truncated));
+    take.insert(QStringLiteral("lines_truncated"), truncated);
+    return take;
+}
+
+bool postTakeMovement(QSqlDatabase &db, const QString &medicineId, const QString &lotId, int delta,
+                      const QString &takeId, QString *error)
+{
+    QSqlQuery movement(db);
+    movement.prepare(QStringLiteral(
+        "INSERT INTO stock_movements (movement_id, medicine_id, lot_id, sale_id,"
+        " quantity_delta, reason, posted_at) VALUES (?,?,?,?,?,?,?)"));
+    movement.addBindValue(QStringLiteral("mov-%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(16)));
+    movement.addBindValue(medicineId);
+    movement.addBindValue(lotId);
+    movement.addBindValue(QString());
+    movement.addBindValue(delta);
+    movement.addBindValue(QStringLiteral("stock_take"));
+    movement.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODate));
+    if (!movement.exec()) {
+        *error = QStringLiteral("movement-failed:%1:%2").arg(takeId, movement.lastError().text());
+        return false;
+    }
+    return true;
+}
+
+// Puts the shelf where the count says it is. Returns false only when the lots
+// cannot absorb the shortage, which means the shelf moved while the count was
+// being typed.
+bool applyCountToShelf(QSqlDatabase &db, const QString &medicineId, int difference,
+                       const QString &takeId, QString *error)
+{
+    if (difference == 0)
+        return true;
+    if (difference > 0) {
+        const QString lotId = QStringLiteral("lot-%1-%2")
+                                  .arg(medicineId,
+                                       QUuid::createUuid().toString(QUuid::Id128).left(12));
+        QSqlQuery insert(db);
+        insert.prepare(QStringLiteral(
+            "INSERT INTO stock_lots (lot_id, medicine_id, batch, quantity, expiry_date,"
+            " received_at, note) VALUES (?,?,'',?,NULL,?,?)"));
+        insert.addBindValue(lotId);
+        insert.addBindValue(medicineId);
+        insert.addBindValue(difference);
+        insert.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODate));
+        insert.addBindValue(QStringLiteral("stock take %1").arg(takeId));
+        if (!insert.exec()) {
+            *error = QStringLiteral("surplus-lot-failed:%1").arg(insert.lastError().text());
+            return false;
+        }
+        return postTakeMovement(db, medicineId, lotId, difference, takeId, error);
+    }
+    int remaining = -difference;
+    QSqlQuery lots(db);
+    lots.prepare(QStringLiteral("SELECT lot_id, quantity FROM stock_lots"
+                                " WHERE medicine_id = ? AND quantity > 0"
+                                " ORDER BY (expiry_date IS NULL), expiry_date ASC, received_at ASC"));
+    lots.addBindValue(medicineId);
+    QVector<QPair<QString, int>> shelf;
+    if (lots.exec()) {
+        while (lots.next())
+            shelf.append(qMakePair(lots.value(0).toString(), lots.value(1).toInt()));
+    }
+    for (const QPair<QString, int> &lot : shelf) {
+        if (remaining <= 0)
+            break;
+        const int taken = qMin(remaining, lot.second);
+        QSqlQuery update(db);
+        update.prepare(QStringLiteral("UPDATE stock_lots SET quantity = quantity - ?"
+                                      " WHERE lot_id = ?"));
+        update.addBindValue(taken);
+        update.addBindValue(lot.first);
+        if (!update.exec()) {
+            *error = QStringLiteral("shortage-failed:%1").arg(update.lastError().text());
+            return false;
+        }
+        if (!postTakeMovement(db, medicineId, lot.first, -taken, takeId, error))
+            return false;
+        remaining -= taken;
+    }
+    if (remaining > 0) {
+        *error = QStringLiteral("shelf-short:%1").arg(medicineId);
+        return false;
+    }
+    return true;
+}
+
+// --- Returning goods to a supplier ---------------------------------------
+//
+// Stock leaves the shop two ways: sold, or sent back. A return is written
+// against the purchase the goods came in on, so the boxes it takes from and the
+// cost it is worth are both facts rather than guesses. What can still be
+// returned is the purchase's own quantity less whatever was already returned
+// against it: a shop cannot send back more than it received, however many times
+// it presses the button.
+
+const char *const kReturnColumns =
+    " return_id, purchase_id, supplier_id, created_at, total_piasters, note, staff_name";
+
+QJsonObject purchaseReturnDocument(QSqlDatabase &db, const QString &returnId)
+{
+    QSqlQuery header(db);
+    header.prepare(QStringLiteral(
+        "SELECT r.return_id, r.purchase_id, r.supplier_id, r.created_at, r.total_piasters,"
+        " r.note, r.staff_name, s.name, p.received_at FROM purchase_returns r"
+        " LEFT JOIN suppliers s ON s.supplier_id = r.supplier_id"
+        " LEFT JOIN purchase_orders p ON p.purchase_id = r.purchase_id"
+        " WHERE r.return_id = ?"));
+    header.addBindValue(returnId);
+    if (!header.exec() || !header.next())
+        return {};
+    QJsonObject doc;
+    doc.insert(QStringLiteral("return_id"), header.value(0).toString());
+    doc.insert(QStringLiteral("purchase_id"), header.value(1).toString());
+    doc.insert(QStringLiteral("supplier_id"), header.value(2).toString());
+    doc.insert(QStringLiteral("created_at"), header.value(3).toString());
+    doc.insert(QStringLiteral("total_piasters"),
+               header.isNull(4) ? QJsonValue() : QJsonValue(header.value(4).toInt()));
+    doc.insert(QStringLiteral("cost_recorded"), !header.isNull(4));
+    doc.insert(QStringLiteral("note"), header.value(5).toString());
+    doc.insert(QStringLiteral("staff_name"), header.value(6).toString());
+    doc.insert(QStringLiteral("supplier_name"), header.value(7).toString());
+    doc.insert(QStringLiteral("received_at"), header.value(8).toString());
+    QJsonArray lines;
+    int units = 0;
+    QSqlQuery rows(db);
+    rows.prepare(QStringLiteral(
+        "SELECT l.medicine_id, l.lot_id, l.quantity, l.unit_cost_piasters, m.name_ar, m.name_en"
+        " FROM purchase_return_lines l LEFT JOIN medicines m ON m.catalogue_id = l.medicine_id"
+        " WHERE l.return_id = ? ORDER BY l.line_no"));
+    rows.addBindValue(returnId);
+    if (rows.exec()) {
+        while (rows.next()) {
+            QJsonObject line;
+            line.insert(QStringLiteral("medicine_id"), rows.value(0).toString());
+            line.insert(QStringLiteral("lot_id"), rows.value(1).toString());
+            line.insert(QStringLiteral("quantity"), rows.value(2).toInt());
+            line.insert(QStringLiteral("unit_cost_piasters"),
+                        rows.isNull(3) ? QJsonValue() : QJsonValue(rows.value(3).toInt()));
+            line.insert(QStringLiteral("name_ar"), rows.value(4).toString());
+            line.insert(QStringLiteral("name_en"), rows.value(5).toString());
+            lines.append(line);
+            units += rows.value(2).toInt();
+        }
+    }
+    doc.insert(QStringLiteral("lines"), lines);
+    doc.insert(QStringLiteral("unit_count"), units);
+    return doc;
+}
+
+// How many of a medicine can still go back on this purchase.
+int returnableQuantity(QSqlDatabase &db, const QString &purchaseId, const QString &medicineId)
+{
+    auto scalar = [&db](const QString &sql, const QString &purchase, const QString &medicine) {
+        QSqlQuery query(db);
+        query.prepare(sql);
+        query.addBindValue(purchase);
+        query.addBindValue(medicine);
+        if (query.exec() && query.next())
+            return query.value(0).toInt();
+        return 0;
+    };
+    const int bought = scalar(QStringLiteral("SELECT COALESCE(SUM(quantity), 0) FROM purchase_lines"
+                                             " WHERE purchase_id = ? AND medicine_id = ?"),
+                              purchaseId, medicineId);
+    const int returned = scalar(QStringLiteral(
+                                    "SELECT COALESCE(SUM(l.quantity), 0) FROM purchase_return_lines l"
+                                    " JOIN purchase_returns r ON r.return_id = l.return_id"
+                                    " WHERE r.purchase_id = ? AND l.medicine_id = ?"),
+                                purchaseId, medicineId);
+    return bought - returned;
+}
+
+QJsonObject savePurchaseReturn(QSqlDatabase &db, const QJsonObject &in, QString *error)
+{
+    const QString purchaseId = in.value(QStringLiteral("purchase_id")).toString().trimmed();
+    if (purchaseId.isEmpty()) {
+        *error = QStringLiteral("unknown-purchase:%1").arg(purchaseId);
+        return {};
+    }
+    QSqlQuery purchase(db);
+    purchase.prepare(QStringLiteral("SELECT supplier_id, status FROM purchase_orders"
+                                    " WHERE purchase_id = ?"));
+    purchase.addBindValue(purchaseId);
+    if (!purchase.exec() || !purchase.next()) {
+        *error = QStringLiteral("unknown-purchase:%1").arg(purchaseId);
+        return {};
+    }
+    const QString supplierId = purchase.value(0).toString();
+    if (purchase.value(1).toString() != QLatin1String("received")) {
+        // Nothing came in on a draft, so nothing can go back on it.
+        *error = QStringLiteral("purchase-not-received:%1").arg(purchaseId);
+        return {};
+    }
+    const QJsonArray linesIn = in.value(QStringLiteral("lines")).toArray();
+    if (linesIn.isEmpty()) {
+        *error = QStringLiteral("no-lines");
+        return {};
+    }
+    struct ReturnLine
+    {
+        QString medicineId;
+        QString lotId;
+        int quantity = 0;
+        QVariant unitCost;
+    };
+    QVector<ReturnLine> lines;
+    QSet<QString> seen;
+    for (const QJsonValue &value : linesIn) {
+        const QJsonObject line = value.toObject();
+        const QString medicineId = line.value(QStringLiteral("medicine_id")).toString().trimmed();
+        if (medicineId.isEmpty()) {
+            *error = QStringLiteral("return-medicine-unknown:");
+            return {};
+        }
+        if (seen.contains(medicineId)) {
+            *error = QStringLiteral("return-duplicate:%1").arg(medicineId);
+            return {};
+        }
+        seen.insert(medicineId);
+        const QJsonValue quantityValue = line.value(QStringLiteral("quantity"));
+        bool quantityOk = false;
+        const int quantity = quantityValue.isDouble()
+                                 ? quantityValue.toInt()
+                                 : quantityValue.toString().trimmed().toInt(&quantityOk);
+        if (!quantityValue.isDouble() && !quantityOk) {
+            *error = QStringLiteral("return-quantity-bad:%1").arg(medicineId);
+            return {};
+        }
+        if (quantity < 1 || quantity > 100000) {
+            *error = QStringLiteral("return-quantity-bad:%1").arg(medicineId);
+            return {};
+        }
+        const int returnable = returnableQuantity(db, purchaseId, medicineId);
+        if (returnable <= 0) {
+            *error = QStringLiteral("return-not-on-purchase:%1").arg(medicineId);
+            return {};
+        }
+        if (quantity > returnable) {
+            *error = QStringLiteral("return-too-many:%1:%2").arg(medicineId).arg(returnable);
+            return {};
+        }
+        // The boxes this purchase brought in, nearest expiry first: the same
+        // order the till sells in, so a return does not take a fresh box and
+        // leave the shop holding the one that goes off first.
+        QSqlQuery lots(db);
+        lots.prepare(QStringLiteral(
+            "SELECT lot_id, quantity, unit_cost_piasters FROM stock_lots"
+            " WHERE medicine_id = ? AND purchase_id = ? AND quantity > 0"
+            " ORDER BY (expiry_date IS NULL), expiry_date ASC, received_at ASC"));
+        lots.addBindValue(medicineId);
+        lots.addBindValue(purchaseId);
+        int remaining = quantity;
+        if (lots.exec()) {
+            while (lots.next() && remaining > 0) {
+                ReturnLine taken;
+                taken.medicineId = medicineId;
+                taken.lotId = lots.value(0).toString();
+                taken.quantity = qMin(remaining, lots.value(1).toInt());
+                taken.unitCost = lots.isNull(2) ? QVariant() : QVariant(lots.value(2).toInt());
+                remaining -= taken.quantity;
+                lines.append(taken);
+            }
+        }
+        if (remaining > 0) {
+            // The shelf no longer holds what the order brought in: some of it
+            // has been sold, and a return of units the shop does not have is a
+            // figure in a book, not a box going back.
+            *error = QStringLiteral("return-not-enough-stock:%1").arg(medicineId);
+            return {};
+        }
+    }
+
+    const QString returnId = QStringLiteral("ret-%1")
+                                 .arg(QUuid::createUuid().toString(QUuid::Id128).left(16));
+    const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
+    QString note = in.value(QStringLiteral("note")).toString().trimmed();
+    if (note.isNull())
+        note = QStringLiteral("");
+    QString staffId = in.value(QStringLiteral("staff_id")).toString();
+    QString staffName = in.value(QStringLiteral("staff_name")).toString().trimmed();
+    if (staffId.isNull())
+        staffId = QStringLiteral("");
+    if (staffName.isNull())
+        staffName = QStringLiteral("");
+    if (staffName.isEmpty() && !staffId.isEmpty()) {
+        QSqlQuery person(db);
+        person.prepare(QStringLiteral("SELECT name FROM staff WHERE staff_id = ?"));
+        person.addBindValue(staffId);
+        if (person.exec() && person.next())
+            staffName = person.value(0).toString();
+    }
+
+    db.transaction();
+    int lineNo = 0;
+    bool costRecorded = true;
+    int total = 0;
+    for (const ReturnLine &line : lines) {
+        QSqlQuery update(db);
+        update.prepare(QStringLiteral("UPDATE stock_lots SET quantity = quantity - ?"
+                                      " WHERE lot_id = ?"));
+        update.addBindValue(line.quantity);
+        update.addBindValue(line.lotId);
+        if (!update.exec()) {
+            *error = QStringLiteral("return-stock-failed:%1").arg(update.lastError().text());
+            db.rollback();
+            return {};
+        }
+        QSqlQuery movement(db);
+        movement.prepare(QStringLiteral(
+            "INSERT INTO stock_movements (movement_id, medicine_id, lot_id, sale_id,"
+            " quantity_delta, reason, posted_at) VALUES (?,?,?,?,?,?,?)"));
+        movement.addBindValue(
+            QStringLiteral("mov-%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(16)));
+        movement.addBindValue(line.medicineId);
+        movement.addBindValue(line.lotId);
+        movement.addBindValue(QString());
+        movement.addBindValue(-line.quantity);
+        movement.addBindValue(QStringLiteral("supplier_return"));
+        movement.addBindValue(now);
+        if (!movement.exec()) {
+            *error = QStringLiteral("return-movement-failed:%1").arg(movement.lastError().text());
+            db.rollback();
+            return {};
+        }
+        QSqlQuery insert(db);
+        insert.prepare(QStringLiteral(
+            "INSERT INTO purchase_return_lines (return_id, line_no, medicine_id, lot_id,"
+            " quantity, unit_cost_piasters) VALUES (?,?,?,?,?,?)"));
+        insert.addBindValue(returnId);
+        insert.addBindValue(++lineNo);
+        insert.addBindValue(line.medicineId);
+        insert.addBindValue(line.lotId);
+        insert.addBindValue(line.quantity);
+        insert.addBindValue(line.unitCost.isNull() ? QVariant(QVariant::Int) : line.unitCost);
+        if (!insert.exec()) {
+            *error = QStringLiteral("return-line-failed:%1").arg(insert.lastError().text());
+            db.rollback();
+            return {};
+        }
+        if (line.unitCost.isNull()) {
+            // One unpriced line is enough to make the return's value unknown.
+            costRecorded = false;
+        } else {
+            total += line.quantity * line.unitCost.toInt();
+        }
+    }
+    QSqlQuery header(db);
+    header.prepare(QStringLiteral(
+        "INSERT INTO purchase_returns (return_id, purchase_id, supplier_id, created_at,"
+        " total_piasters, note, staff_id, staff_name) VALUES (?,?,?,?,?,?,?,?)"));
+    header.addBindValue(returnId);
+    header.addBindValue(purchaseId);
+    header.addBindValue(supplierId);
+    header.addBindValue(now);
+    header.addBindValue(costRecorded ? QVariant(total) : QVariant(QVariant::Int));
+    header.addBindValue(note);
+    header.addBindValue(staffId);
+    header.addBindValue(staffName);
+    if (!header.exec()) {
+        *error = QStringLiteral("return-failed:%1").arg(header.lastError().text());
+        db.rollback();
+        return {};
+    }
+    if (!db.commit()) {
+        *error = QStringLiteral("return-commit-failed:%1").arg(db.lastError().text());
+        db.rollback();
+        return {};
+    }
+    logLine(QStringLiteral("purchase return %1 on %2: %3 units, value %4")
+                .arg(returnId, purchaseId)
+                .arg(lineNo)
+                .arg(costRecorded ? QString::number(total) : QStringLiteral("not recorded")));
+    return purchaseReturnDocument(db, returnId);
+}
+
+// The close of a working day, read back as stored.
+QJsonObject dayClosureRow(const QSqlQuery &row)
+{
+    QJsonObject closure;
+    closure.insert(QStringLiteral("day"), row.value(0).toString());
+    closure.insert(QStringLiteral("expected_cash_piasters"), row.value(1).toInt());
+    closure.insert(QStringLiteral("counted_cash_piasters"), row.value(2).toInt());
+    closure.insert(QStringLiteral("difference_piasters"), row.value(3).toInt());
+    closure.insert(QStringLiteral("note"), row.value(4).toString());
+    closure.insert(QStringLiteral("closed_at"), row.value(5).toString());
+    closure.insert(QStringLiteral("staff_name"), row.value(6).toString());
+    return closure;
+}
+
+const char *const kClosureColumns =
+    " day, expected_cash_piasters, counted_cash_piasters, difference_piasters,"
+    " note, closed_at, staff_name";
+
+// What should be in the drawer when a day is closed.
+//
+// Two ways in. The first close of a shop's life starts from the figure the shop
+// typed in Settings as the cash that was in the drawer before the program, and
+// adds every day up to this one - which is what the Finance page already shows
+// as the running cash box. Every close after that starts from what the shop
+// counted at the last close, because that is the number it said was really
+// there, and adds only this day's movement. A close therefore carries the
+// drawer forward instead of pretending each day begins from the same figure.
+QJsonObject dayCloseFigures(QSqlDatabase &db, const QString &day, QString *error)
+{
+    QJsonObject out;
+    QSqlQuery closure(db);
+    closure.prepare(QStringLiteral("SELECT%1 FROM day_closures WHERE day < ?"
+                                   " ORDER BY day DESC LIMIT 1").arg(QLatin1String(kClosureColumns)));
+    closure.addBindValue(day);
+    const bool havePrevious = closure.exec() && closure.next();
+    const QJsonObject previous = havePrevious ? dayClosureRow(closure) : QJsonObject();
+
+    QJsonObject summary = financeSummary(db, day, error);
+    const int openingCash = summary.value(QStringLiteral("opening_cash_piasters")).toInt();
+    const int dayIn = summary.value(QStringLiteral("today_in_piasters")).toInt();
+    const int dayOut = summary.value(QStringLiteral("today_out_piasters")).toInt();
+
+    int start = 0;
+    int expected = 0;
+    if (havePrevious) {
+        start = previous.value(QStringLiteral("counted_cash_piasters")).toInt();
+        expected = start + dayIn - dayOut;
+        out.insert(QStringLiteral("starts_from"), QStringLiteral("previous-close"));
+        out.insert(QStringLiteral("previous"), previous);
+    } else {
+        // No earlier close: the drawer began at the shop's own figure and has
+        // moved by every day up to this one, so the running figures already
+        // carry today and are not added again.
+        const int runningIn = summary.value(QStringLiteral("running_in_piasters")).toInt();
+        const int runningOut = summary.value(QStringLiteral("running_out_piasters")).toInt();
+        start = openingCash;
+        expected = openingCash + runningIn - runningOut;
+        out.insert(QStringLiteral("starts_from"),
+                   openingCash > 0 ? QStringLiteral("opening-cash")
+                                   : QStringLiteral("first-sale"));
+        out.insert(QStringLiteral("opening_cash_piasters"), openingCash);
+    }
+    out.insert(QStringLiteral("day"), day);
+    out.insert(QStringLiteral("start_cash_piasters"), start);
+    out.insert(QStringLiteral("day_in_piasters"), dayIn);
+    out.insert(QStringLiteral("day_out_piasters"), dayOut);
+    out.insert(QStringLiteral("expected_cash_piasters"), expected);
+    out.insert(QStringLiteral("figures"), summary);
+    return out;
 }
 
 // A day's money in and money out, and the same for the month and the whole
@@ -3323,8 +4347,13 @@ QJsonObject supplierDocument(QSqlDatabase &db, const QString &supplierId)
         // order that was left on account. An order paid at the counter adds
         // nothing to it, however large it was.
         supplier.insert(QStringLiteral("unpaid_piasters"), totals.value(3).toInt());
+        // What is owed is the opening balance plus the unpaid orders, less the
+        // returns valued against them and less what has been paid since.
+        const SupplierAccount account = supplierAccount(db, supplierId);
         supplier.insert(QStringLiteral("owed_piasters"),
-                        query.value(6).toInt() + totals.value(3).toInt());
+                        account.opening + account.unpaid - account.returned - account.paid);
+        supplier.insert(QStringLiteral("returned_piasters"), account.returned);
+        supplier.insert(QStringLiteral("paid_since_piasters"), account.paid);
     }
     return supplier;
 }
@@ -3467,7 +4496,11 @@ QJsonArray findSuppliers(QSqlDatabase &db, const QString &query, int limit, QStr
         supplier.insert(QStringLiteral("purchase_count"), rows.value(8).toInt());
         supplier.insert(QStringLiteral("purchased_piasters"), purchased);
         supplier.insert(QStringLiteral("unpaid_piasters"), unpaid);
-        supplier.insert(QStringLiteral("owed_piasters"), opening + unpaid);
+        // The list and the supplier's own page have to agree, so both ask the
+        // same question: opening, plus unpaid orders, less returns and payments.
+        const SupplierAccount account = supplierAccount(db, rows.value(0).toString());
+        supplier.insert(QStringLiteral("owed_piasters"),
+                        account.opening + account.unpaid - account.returned - account.paid);
         out.append(supplier);
     }
     return out;
@@ -4337,7 +5370,8 @@ QJsonObject receiveStock(QSqlDatabase &db, const QString &medicineId, int quanti
 QJsonObject shelfFor(QSqlDatabase &db, const QString &medicineId, QString *error)
 {
     QSqlQuery medicine(db);
-    medicine.prepare(QStringLiteral("SELECT name_ar, price_piasters, sale_unit_name_ar"
+    medicine.prepare(QStringLiteral("SELECT name_ar, price_piasters, sale_unit_name_ar, price_known,"
+                                    " barcode, name_en"
                                     " FROM medicines WHERE catalogue_id = ?"));
     medicine.addBindValue(medicineId);
     if (!medicine.exec() || !medicine.next()) {
@@ -4381,6 +5415,12 @@ QJsonObject shelfFor(QSqlDatabase &db, const QString &medicineId, QString *error
     shelf.insert(QStringLiteral("medicine_id"), medicineId);
     shelf.insert(QStringLiteral("name"), medicine.value(0).toString());
     shelf.insert(QStringLiteral("price_piasters"), medicine.value(1).toInt());
+    // Whether the price means anything: a medicine the export never priced is
+    // not free, and a label must not print 0.00 on it.
+    shelf.insert(QStringLiteral("price_known"), medicine.value(3).toInt() != 0);
+    // The barcode and the English name, for a label printed from this shelf.
+    shelf.insert(QStringLiteral("barcode"), medicine.value(4).toString());
+    shelf.insert(QStringLiteral("name_en"), medicine.value(5).toString());
     shelf.insert(QStringLiteral("unit"), medicine.value(2).toString());
     shelf.insert(QStringLiteral("tracked"), !array.isEmpty());
     shelf.insert(QStringLiteral("on_hand"), onHand);
@@ -5962,6 +7002,808 @@ private:
             writeLine(socket, reply);
             return;
         }
+        // What a day's close would say before it is signed: the figure the
+        // program works out, where that figure starts, and what the day moved.
+        if (command == QStringLiteral("day_close_preview")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            QString day = request.value(QStringLiteral("day")).toString().trimmed();
+            if (day.isEmpty())
+                day = QDate::currentDate().toString(Qt::ISODate);
+            QString failure;
+            QJsonObject figures = dayCloseFigures(db, day, &failure);
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("preview"), figures);
+            QSqlQuery closed(db);
+            closed.prepare(QStringLiteral("SELECT%1 FROM day_closures WHERE day = ?")
+                               .arg(QLatin1String(kClosureColumns)));
+            closed.addBindValue(day);
+            if (closed.exec() && closed.next())
+                reply.insert(QStringLiteral("closed"), dayClosureRow(closed));
+            else
+                reply.insert(QStringLiteral("closed"), QJsonValue());
+            if (!failure.isEmpty())
+                reply.insert(QStringLiteral("warning"), failure);
+            writeLine(socket, reply);
+            return;
+        }
+        // Closing a day stores what the program expected, what the shop counted
+        // and the difference. A day is closed once: a second close is refused,
+        // because a close that can be quietly replaced is not a record of
+        // anything.
+        if (command == QStringLiteral("day_close_save")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            // A close with no day named is today's: the window closes the day it
+            // is looking at, and the shop should not have to type a date to do
+            // the thing it does every night.
+            QString day = request.value(QStringLiteral("day")).toString().trimmed();
+            if (day.isEmpty())
+                day = QDate::currentDate().toString(Qt::ISODate);
+            const QDate date = QDate::fromString(day, Qt::ISODate);
+            QString refusal;
+            if (!date.isValid())
+                refusal = QStringLiteral("bad-day");
+            else if (date > QDate::currentDate())
+                refusal = QStringLiteral("day-not-yet");
+            // The window sends the amount as a number of piasters and a test
+            // sends it as text; both are the same figure, so both are read.
+            bool countedOk = false;
+            const QJsonValue countedValue =
+                request.value(QStringLiteral("counted_cash_piasters"));
+            int counted = 0;
+            if (countedValue.isDouble()) {
+                counted = countedValue.toInt();
+                countedOk = true;
+            } else {
+                counted = countedValue.toString().toInt(&countedOk);
+            }
+            if (refusal.isEmpty() && (!countedOk || counted < 0))
+                refusal = QStringLiteral("bad-counted-cash");
+            QJsonObject stored;
+            if (refusal.isEmpty()) {
+                QSqlQuery existing(db);
+                existing.prepare(QStringLiteral("SELECT 1 FROM day_closures WHERE day = ?"));
+                existing.addBindValue(day);
+                if (existing.exec() && existing.next())
+                    refusal = QStringLiteral("day-already-closed");
+            }
+            if (refusal.isEmpty()) {
+                QString failure;
+                const QJsonObject figures = dayCloseFigures(db, day, &failure);
+                const int expected =
+                    figures.value(QStringLiteral("expected_cash_piasters")).toInt();
+                const QString staffId = request.value(QStringLiteral("staff_id")).toString();
+                QString staffName = request.value(QStringLiteral("staff_name")).toString().trimmed();
+                if (staffName.isEmpty() && !staffId.isEmpty()) {
+                    QSqlQuery person(db);
+                    person.prepare(QStringLiteral("SELECT name FROM staff WHERE staff_id = ?"));
+                    person.addBindValue(staffId);
+                    if (person.exec() && person.next())
+                        staffName = person.value(0).toString();
+                }
+                // An empty QString binds as SQL NULL, and these columns are
+                // NOT NULL: a close with no note and no one signed in is an
+                // empty string, not an absent one.
+                QString note = request.value(QStringLiteral("note")).toString().trimmed();
+                if (note.isNull())
+                    note = QStringLiteral("");
+                if (staffName.isNull())
+                    staffName = QStringLiteral("");
+                QString staffKey = staffId;
+                if (staffKey.isNull())
+                    staffKey = QStringLiteral("");
+                QSqlQuery insert(db);
+                insert.prepare(QStringLiteral(
+                    "INSERT INTO day_closures (day, expected_cash_piasters, counted_cash_piasters,"
+                    " difference_piasters, note, closed_at, staff_id, staff_name)"
+                    " VALUES (?,?,?,?,?,?,?,?)"));
+                insert.addBindValue(day);
+                insert.addBindValue(expected);
+                insert.addBindValue(counted);
+                insert.addBindValue(counted - expected);
+                insert.addBindValue(note);
+                insert.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODate));
+                insert.addBindValue(staffKey);
+                insert.addBindValue(staffName);
+                if (!insert.exec()) {
+                    logLine(QStringLiteral("day close refused: %1").arg(insert.lastError().text()));
+                    refusal = QStringLiteral("day-close-failed");
+                } else {
+                    QSqlQuery read(db);
+                    read.prepare(QStringLiteral("SELECT%1 FROM day_closures WHERE day = ?")
+                                     .arg(QLatin1String(kClosureColumns)));
+                    read.addBindValue(day);
+                    if (read.exec() && read.next())
+                        stored = dayClosureRow(read);
+                    logLine(QStringLiteral("day %1 closed at %2 counted, %3 expected")
+                                .arg(day)
+                                .arg(counted)
+                                .arg(expected));
+                }
+            }
+            QJsonObject reply;
+            if (stored.isEmpty()) {
+                logLine(QStringLiteral("day close refused: %1").arg(refusal));
+                reply.insert(QStringLiteral("status"), QStringLiteral("refused"));
+                reply.insert(QStringLiteral("reason"), refusal);
+            } else {
+                reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+                reply.insert(QStringLiteral("closure"), stored);
+            }
+            writeLine(socket, reply);
+            return;
+        }
+        // The period's movements as one file the accountant opens in Excel: every
+        // sale, void, return, purchase and expense with its date, its reference
+        // and its money, in the order it happened. Nothing is summarised and
+        // nothing is left out, because a ledger with holes in it is worse than no
+        // ledger at all.
+        if (command == QStringLiteral("accountant_export")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            const QString from = request.value(QStringLiteral("from")).toString().trimmed();
+            const QString to = request.value(QStringLiteral("to")).toString().trimmed();
+            QString path = request.value(QStringLiteral("path")).toString().trimmed();
+            const bool arabic =
+                request.value(QStringLiteral("lang")).toString() == QLatin1String("ar");
+            const QDate fromDate = QDate::fromString(from, Qt::ISODate);
+            const QDate toDate = QDate::fromString(to, Qt::ISODate);
+            QString refusal;
+            if (!fromDate.isValid() || !toDate.isValid())
+                refusal = QStringLiteral("bad-period");
+            else if (fromDate > toDate)
+                refusal = QStringLiteral("period-backwards");
+            if (refusal.isEmpty() && path.isEmpty()) {
+                const QString folder = QDir(g_dataDir).filePath(QStringLiteral("exports"));
+                QDir().mkpath(folder);
+                path = QDir(folder).filePath(
+                    QStringLiteral("dawak-%1-%2.csv").arg(from, to));
+            }
+            struct Line
+            {
+                QString day;
+                QString kind;
+                QString reference;
+                QString description;
+                int in = 0;
+                int out = 0;
+                QString payment;
+                QString staff;
+            };
+            QVector<Line> lines;
+            if (refusal.isEmpty()) {
+                QSqlQuery sales(db);
+                sales.prepare(QStringLiteral(
+                    "SELECT s.posted_day, s.number, s.line_count, s.total_piasters,"
+                    " s.payment_method, (SELECT name FROM staff WHERE staff_id = s.staff_id)"
+                    " FROM sales s WHERE s.posted_day >= ? AND s.posted_day <= ?"));
+                sales.addBindValue(from);
+                sales.addBindValue(to);
+                if (!sales.exec()) {
+                    logLine(QStringLiteral("accountant export: sales unreadable: %1")
+                                .arg(sales.lastError().text()));
+                    refusal = QStringLiteral("export-failed");
+                } else {
+                    while (sales.next()) {
+                        Line line;
+                        line.day = sales.value(0).toString();
+                        line.kind = arabic ? QStringLiteral("بيع") : QStringLiteral("sale");
+                        line.reference = QString::number(sales.value(1).toInt());
+                        // How many lines the sale had, counted the way each
+                        // language counts: Arabic has a dual and a plural of its
+                        // own, and "1 lines" is not English either.
+                        const int lineCount = sales.value(2).toInt();
+                        if (!arabic) {
+                            line.description = lineCount == 1
+                                                   ? QStringLiteral("1 line")
+                                                   : QStringLiteral("%1 lines").arg(lineCount);
+                        } else if (lineCount == 1) {
+                            line.description = QStringLiteral("صنف واحد");
+                        } else if (lineCount == 2) {
+                            line.description = QStringLiteral("صنفان");
+                        } else if (lineCount >= 3 && lineCount <= 10) {
+                            line.description = QStringLiteral("%1 أصناف").arg(lineCount);
+                        } else {
+                            line.description = QStringLiteral("%1 صنفًا").arg(lineCount);
+                        }
+                        line.in = sales.value(3).toInt();
+                        // The payment in the words the shop uses, not the key the
+                        // database keeps: "cash" on the accountant's sheet is a
+                        // word he has to translate back to himself.
+                        const QString method = sales.value(4).toString();
+                        if (arabic) {
+                            line.payment = method == QLatin1String("card")
+                                               ? QStringLiteral("بطاقة")
+                                               : QStringLiteral("نقدي");
+                        } else {
+                            line.payment = method;
+                        }
+                        line.staff = sales.value(5).toString();
+                        lines.append(line);
+                    }
+                }
+                QSqlQuery voids(db);
+                voids.prepare(QStringLiteral(
+                    "SELECT v.posted_day, s.number, v.amount_piasters, v.reason FROM sale_voids v"
+                    " LEFT JOIN sales s ON s.sale_id = v.sale_id"
+                    " WHERE v.posted_day >= ? AND v.posted_day <= ?"));
+                voids.addBindValue(from);
+                voids.addBindValue(to);
+                if (!voids.exec()) {
+                    logLine(QStringLiteral("accountant export: voids unreadable: %1")
+                                .arg(voids.lastError().text()));
+                    refusal = QStringLiteral("export-failed");
+                } else {
+                    while (voids.next()) {
+                        Line line;
+                        line.day = voids.value(0).toString();
+                        line.kind = arabic ? QStringLiteral("إلغاء بيع")
+                                           : QStringLiteral("void");
+                        line.reference = QString::number(voids.value(1).toInt());
+                        line.description = voids.value(3).toString();
+                        line.out = voids.value(2).toInt();
+                        lines.append(line);
+                    }
+                }
+                QSqlQuery returns(db);
+                returns.prepare(QStringLiteral(
+                    "SELECT r.posted_day, s.number, r.amount_piasters, r.reason FROM sale_returns r"
+                    " LEFT JOIN sales s ON s.sale_id = r.sale_id"
+                    " WHERE r.posted_day >= ? AND r.posted_day <= ?"));
+                returns.addBindValue(from);
+                returns.addBindValue(to);
+                if (!returns.exec()) {
+                    logLine(QStringLiteral("accountant export: returns unreadable: %1")
+                                .arg(returns.lastError().text()));
+                    refusal = QStringLiteral("export-failed");
+                } else {
+                    while (returns.next()) {
+                        Line line;
+                        line.day = returns.value(0).toString();
+                        line.kind = arabic ? QStringLiteral("مرتجع")
+                                           : QStringLiteral("return");
+                        line.reference = QString::number(returns.value(1).toInt());
+                        line.description = returns.value(3).toString();
+                        line.out = returns.value(2).toInt();
+                        lines.append(line);
+                    }
+                }
+                QSqlQuery purchases(db);
+                purchases.prepare(QStringLiteral(
+                    "SELECT substr(received_at, 1, 10),"
+                    " (SELECT name FROM suppliers WHERE supplier_id = purchase_orders.supplier_id),"
+                    " paid_piasters, note FROM purchase_orders WHERE status = 'received'"
+                    " AND substr(received_at, 1, 10) >= ? AND substr(received_at, 1, 10) <= ?"));
+                purchases.addBindValue(from);
+                purchases.addBindValue(to);
+                if (!purchases.exec()) {
+                    logLine(QStringLiteral("accountant export: purchases unreadable: %1")
+                                .arg(purchases.lastError().text()));
+                    refusal = QStringLiteral("export-failed");
+                } else {
+                    while (purchases.next()) {
+                        Line line;
+                        line.day = purchases.value(0).toString();
+                        line.kind = arabic ? QStringLiteral("مشتريات")
+                                           : QStringLiteral("purchase");
+                        // The supplier is the reference the shop knows a purchase
+                        // by; the order's own id is a string of letters nobody at
+                        // the shop would recognise on paper.
+                        line.reference = purchases.value(1).toString();
+                        line.description = purchases.value(3).toString();
+                        line.out = purchases.value(2).toInt();
+                        lines.append(line);
+                    }
+                }
+                QSqlQuery expenses(db);
+                expenses.prepare(QStringLiteral(
+                    "SELECT spent_day, category, amount_piasters, note FROM expenses"
+                    " WHERE spent_day >= ? AND spent_day <= ?"));
+                expenses.addBindValue(from);
+                expenses.addBindValue(to);
+                if (!expenses.exec()) {
+                    logLine(QStringLiteral("accountant export: expenses unreadable: %1")
+                                .arg(expenses.lastError().text()));
+                    refusal = QStringLiteral("export-failed");
+                } else {
+                    while (expenses.next()) {
+                        Line line;
+                        line.day = expenses.value(0).toString();
+                        line.kind = arabic ? QStringLiteral("مصروف")
+                                           : QStringLiteral("expense");
+                        const QString category = expenses.value(1).toString();
+                        // The category in the words the shop reads on its own
+                        // screen; the stored key is Latin and means nothing to
+                        // an accountant holding the file.
+                        if (arabic) {
+                            if (category == QLatin1String("rent"))
+                                line.reference = QStringLiteral("إيجار");
+                            else if (category == QLatin1String("wages"))
+                                line.reference = QStringLiteral("أجور");
+                            else if (category == QLatin1String("electricity"))
+                                line.reference = QStringLiteral("كهرباء");
+                            else
+                                line.reference = QStringLiteral("أخرى");
+                        } else {
+                            line.reference = category;
+                        }
+                        line.description = expenses.value(3).toString();
+                        line.out = expenses.value(2).toInt();
+                        lines.append(line);
+                    }
+                }
+            }
+            if (refusal.isEmpty() && lines.isEmpty())
+                refusal = QStringLiteral("nothing-to-export");
+            int totalIn = 0;
+            int totalOut = 0;
+            if (refusal.isEmpty()) {
+                std::sort(lines.begin(), lines.end(), [](const Line &a, const Line &b) {
+                    return a.day < b.day;
+                });
+                QFile file(path);
+                if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    refusal = QStringLiteral("export-unwritable");
+                } else {
+                    // The byte-order mark is what makes Excel read the Arabic
+                    // headers as Arabic instead of as a row of punctuation.
+                    file.write("\xEF\xBB\xBF");
+                    QString csv;
+                    const QStringList headers =
+                        arabic ? QStringList{QStringLiteral("التاريخ"), QStringLiteral("النوع"),
+                                             QStringLiteral("المرجع"), QStringLiteral("البيان"),
+                                             QStringLiteral("داخل"), QStringLiteral("خارج"),
+                                             QStringLiteral("طريقة الدفع"), QStringLiteral("الموظف")}
+                               : QStringList{QStringLiteral("Date"), QStringLiteral("Kind"),
+                                             QStringLiteral("Reference"),
+                                             QStringLiteral("Description"),
+                                             QStringLiteral("In"), QStringLiteral("Out"),
+                                             QStringLiteral("Payment"), QStringLiteral("Staff")};
+                    QStringList headerFields;
+                    for (const QString &header : headers)
+                        headerFields << csvField(header);
+                    csv += headerFields.join(QLatin1Char(',')) + QLatin1Char('\n');
+                    for (const Line &line : lines) {
+                        totalIn += line.in;
+                        totalOut += line.out;
+                        QStringList fields;
+                        fields << csvField(line.day) << csvField(line.kind)
+                               << csvField(line.reference)
+                               << csvField(line.description) << csvField(csvMoney(line.in))
+                               << csvField(csvMoney(line.out)) << csvField(line.payment)
+                               << csvField(line.staff);
+                        csv += fields.join(QLatin1Char(',')) + QLatin1Char('\n');
+                    }
+                    file.write(csv.toUtf8());
+                    file.close();
+                }
+            }
+            QJsonObject reply;
+            if (!refusal.isEmpty()) {
+                logLine(QStringLiteral("accountant export refused: %1").arg(refusal));
+                reply.insert(QStringLiteral("status"), QStringLiteral("refused"));
+                reply.insert(QStringLiteral("reason"), refusal);
+                writeLine(socket, reply);
+                return;
+            }
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("path"), path);
+            reply.insert(QStringLiteral("rows"), lines.size());
+            reply.insert(QStringLiteral("in_piasters"), totalIn);
+            reply.insert(QStringLiteral("out_piasters"), totalOut);
+            logLine(QStringLiteral("accountant export written: %1 rows to %2")
+                        .arg(lines.size())
+                        .arg(path));
+            writeLine(socket, reply);
+            return;
+        }
+        if (command == QStringLiteral("day_close_list")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            int limit = request.value(QStringLiteral("limit")).toString().toInt();
+            if (limit <= 0 || limit > 60)
+                limit = 14;
+            QJsonArray closures;
+            QSqlQuery rows(db);
+            rows.prepare(QStringLiteral("SELECT%1 FROM day_closures ORDER BY day DESC LIMIT %2")
+                             .arg(QLatin1String(kClosureColumns))
+                             .arg(limit));
+            if (rows.exec()) {
+                while (rows.next())
+                    closures.append(dayClosureRow(rows));
+            }
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("closures"), closures);
+            writeLine(socket, reply);
+            return;
+        }
+        // What a count of one medicine would be compared against, and what the
+        // last count of it found. The card shows this before a figure is typed,
+        // so the shop is never asked to count against a number it cannot see.
+        if (command == QStringLiteral("stock_take_preview")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            QSqlQuery count(db);
+            if (count.exec(QStringLiteral("SELECT COUNT(*) FROM stock_takes")) && count.next())
+                reply.insert(QStringLiteral("takes"), count.value(0).toInt());
+            QSqlQuery last(db);
+            last.prepare(QStringLiteral("SELECT%1 FROM stock_takes ORDER BY taken_at DESC,"
+                                        " rowid DESC LIMIT 1").arg(QLatin1String(kTakeColumns)));
+            if (last.exec() && last.next())
+                reply.insert(QStringLiteral("last_take"),
+                             takeWithLines(db, last.value(0).toString(), 200));
+            else
+                reply.insert(QStringLiteral("last_take"), QJsonValue());
+            const QString medicineId =
+                request.value(QStringLiteral("medicine_id")).toString().trimmed();
+            if (!medicineId.isEmpty()) {
+                QJsonObject line;
+                line.insert(QStringLiteral("medicine_id"), medicineId);
+                line.insert(QStringLiteral("name"), takeLineName(db, medicineId));
+                line.insert(QStringLiteral("system_quantity"), systemQuantity(db, medicineId));
+                const QString today = QDate::currentDate().toString(Qt::ISODate);
+                QSqlQuery expired(db);
+                expired.prepare(QStringLiteral(
+                    "SELECT COALESCE(SUM(quantity), 0) FROM stock_lots"
+                    " WHERE medicine_id = ? AND expiry_date IS NOT NULL AND expiry_date < ?"));
+                expired.addBindValue(medicineId);
+                expired.addBindValue(today);
+                line.insert(QStringLiteral("expired_units"),
+                            (expired.exec() && expired.next()) ? expired.value(0).toInt() : 0);
+                QSqlQuery previous(db);
+                previous.prepare(QStringLiteral(
+                    "SELECT t.taken_at, l.counted_quantity, l.difference_units"
+                    " FROM stock_take_lines l JOIN stock_takes t ON t.take_id = l.take_id"
+                    " WHERE l.medicine_id = ? ORDER BY t.taken_at DESC, t.rowid DESC LIMIT 1"));
+                previous.addBindValue(medicineId);
+                if (previous.exec() && previous.next()) {
+                    QJsonObject prior;
+                    prior.insert(QStringLiteral("taken_at"), previous.value(0).toString());
+                    prior.insert(QStringLiteral("counted_quantity"), previous.value(1).toInt());
+                    prior.insert(QStringLiteral("difference_units"), previous.value(2).toInt());
+                    line.insert(QStringLiteral("last_count"), prior);
+                } else {
+                    line.insert(QStringLiteral("last_count"), QJsonValue());
+                }
+                reply.insert(QStringLiteral("line"), line);
+            }
+            writeLine(socket, reply);
+            return;
+        }
+        // Recording a count. The system figure is read at the moment of the
+        // save, not taken from the window: a sale made while the count was being
+        // typed has already moved the shelf, and the difference has to be
+        // against what the shelf holds now.
+        if (command == QStringLiteral("stock_take_save")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            const QJsonArray linesIn = request.value(QStringLiteral("lines")).toArray();
+            QString refusal;
+            if (linesIn.isEmpty())
+                refusal = QStringLiteral("no-lines");
+            QString note = request.value(QStringLiteral("note")).toString().trimmed();
+            if (note.isNull())
+                note = QStringLiteral("");
+            QString staffId = request.value(QStringLiteral("staff_id")).toString();
+            QString staffName = request.value(QStringLiteral("staff_name")).toString().trimmed();
+            if (staffId.isNull())
+                staffId = QStringLiteral("");
+            if (staffName.isNull())
+                staffName = QStringLiteral("");
+            if (staffName.isEmpty() && !staffId.isEmpty()) {
+                QSqlQuery person(db);
+                person.prepare(QStringLiteral("SELECT name FROM staff WHERE staff_id = ?"));
+                person.addBindValue(staffId);
+                if (person.exec() && person.next())
+                    staffName = person.value(0).toString();
+            }
+            struct Counted
+            {
+                QString medicineId;
+                int counted = 0;
+                QString note;
+            };
+            QVector<Counted> counted;
+            QSet<QString> seen;
+            for (const QJsonValue &value : linesIn) {
+                if (!refusal.isEmpty())
+                    break;
+                const QJsonObject line = value.toObject();
+                const QString medicineId =
+                    line.value(QStringLiteral("medicine_id")).toString().trimmed();
+                if (medicineId.isEmpty()) {
+                    refusal = QStringLiteral("bad-medicine");
+                    break;
+                }
+                if (seen.contains(medicineId)) {
+                    // One count per medicine per take: two lines for the same
+                    // medicine would each apply their own correction to the same
+                    // shelf, and the second would be against a shelf the first
+                    // had already moved.
+                    refusal = QStringLiteral("duplicate-medicine:%1").arg(medicineId);
+                    break;
+                }
+                seen.insert(medicineId);
+                const QJsonValue countedValue = line.value(QStringLiteral("counted_quantity"));
+                bool countedOk = false;
+                int amount = 0;
+                if (countedValue.isDouble()) {
+                    amount = countedValue.toInt();
+                    countedOk = true;
+                } else {
+                    amount = countedValue.toString().trimmed().toInt(&countedOk);
+                }
+                if (!countedOk || amount < 0 || amount > 1000000) {
+                    refusal = QStringLiteral("bad-counted:%1").arg(medicineId);
+                    break;
+                }
+                QSqlQuery medicine(db);
+                medicine.prepare(QStringLiteral("SELECT 1 FROM medicines WHERE catalogue_id = ?"));
+                medicine.addBindValue(medicineId);
+                if (!medicine.exec() || !medicine.next()) {
+                    refusal = QStringLiteral("unknown-medicine:%1").arg(medicineId);
+                    break;
+                }
+                Counted entry;
+                entry.medicineId = medicineId;
+                entry.counted = amount;
+                entry.note = line.value(QStringLiteral("note")).toString().trimmed();
+                if (entry.note.isNull())
+                    entry.note = QStringLiteral("");
+                counted.append(entry);
+            }
+            QJsonObject stored;
+            if (refusal.isEmpty()) {
+                const QString takeId = QStringLiteral("take-%1")
+                                           .arg(QUuid::createUuid().toString(QUuid::Id128).left(16));
+                const QString takenAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+                int differenceUnits = 0;
+                db.transaction();
+                bool wrote = true;
+                QString failure;
+                for (const Counted &entry : counted) {
+                    const int system = systemQuantity(db, entry.medicineId);
+                    const int difference = entry.counted - system;
+                    if (!applyCountToShelf(db, entry.medicineId, difference, takeId, &failure)) {
+                        wrote = false;
+                        break;
+                    }
+                    QSqlQuery line(db);
+                    line.prepare(QStringLiteral(
+                        "INSERT INTO stock_take_lines (take_id, medicine_id, system_quantity,"
+                        " counted_quantity, difference_units, note) VALUES (?,?,?,?,?,?)"));
+                    line.addBindValue(takeId);
+                    line.addBindValue(entry.medicineId);
+                    line.addBindValue(system);
+                    line.addBindValue(entry.counted);
+                    line.addBindValue(difference);
+                    line.addBindValue(entry.note);
+                    if (!line.exec()) {
+                        wrote = false;
+                        failure = QStringLiteral("line-failed:%1").arg(line.lastError().text());
+                        break;
+                    }
+                    differenceUnits += difference;
+                }
+                if (wrote) {
+                    QSqlQuery take(db);
+                    take.prepare(QStringLiteral(
+                        "INSERT INTO stock_takes (take_id, taken_at, note, staff_id, staff_name,"
+                        " line_count, difference_units) VALUES (?,?,?,?,?,?,?)"));
+                    take.addBindValue(takeId);
+                    take.addBindValue(takenAt);
+                    take.addBindValue(note);
+                    take.addBindValue(staffId);
+                    take.addBindValue(staffName);
+                    take.addBindValue(counted.size());
+                    take.addBindValue(differenceUnits);
+                    if (!take.exec()) {
+                        wrote = false;
+                        failure = QStringLiteral("take-failed:%1").arg(take.lastError().text());
+                    }
+                }
+                if (!wrote) {
+                    db.rollback();
+                    refusal = failure.isEmpty() ? QStringLiteral("take-failed") : failure;
+                } else {
+                    db.commit();
+                    stored = takeWithLines(db, takeId, 200);
+                    logLine(QStringLiteral("stock take %1: %2 lines, difference %3 units")
+                                .arg(takeId)
+                                .arg(counted.size())
+                                .arg(differenceUnits));
+                }
+            }
+            QJsonObject reply;
+            if (stored.isEmpty()) {
+                logLine(QStringLiteral("stock take refused: %1").arg(refusal));
+                reply.insert(QStringLiteral("status"), QStringLiteral("refused"));
+                reply.insert(QStringLiteral("reason"), refusal);
+            } else {
+                reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+                reply.insert(QStringLiteral("take"), stored);
+            }
+            writeLine(socket, reply);
+            return;
+        }
+        if (command == QStringLiteral("stock_take_list")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            int limit = request.value(QStringLiteral("limit")).toString().toInt();
+            if (limit <= 0 || limit > 60)
+                limit = 14;
+            QJsonArray takes;
+            QSqlQuery rows(db);
+            rows.prepare(QStringLiteral("SELECT%1 FROM stock_takes ORDER BY taken_at DESC,"
+                                        " rowid DESC LIMIT ?").arg(QLatin1String(kTakeColumns)));
+            rows.addBindValue(limit);
+            if (rows.exec()) {
+                while (rows.next())
+                    takes.append(takeWithLines(db, rows.value(0).toString(), 200));
+            }
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("takes"), takes);
+            writeLine(socket, reply);
+            return;
+        }
+        // Goods going back to the supplier. Written against the purchase they
+        // came in on, so the boxes and the cost are the order's own.
+        if (command == QStringLiteral("purchase_return_save")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            QString failure;
+            const QJsonObject written = savePurchaseReturn(db, request, &failure);
+            QJsonObject reply;
+            if (written.isEmpty()) {
+                logLine(QStringLiteral("purchase return refused: %1").arg(failure));
+                reply.insert(QStringLiteral("status"), QStringLiteral("refused"));
+                reply.insert(QStringLiteral("reason"), failure);
+            } else {
+                reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+                reply.insert(QStringLiteral("purchase_return"), written);
+            }
+            writeLine(socket, reply);
+            return;
+        }
+        if (command == QStringLiteral("purchase_return_list")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            const QString purchaseId =
+                request.value(QStringLiteral("purchase_id")).toString().trimmed();
+            int limit = request.value(QStringLiteral("limit")).toString().toInt();
+            if (limit <= 0 || limit > 200)
+                limit = 50;
+            QSqlQuery rows(db);
+            if (purchaseId.isEmpty()) {
+                rows.prepare(QStringLiteral("SELECT%1 FROM purchase_returns"
+                                            " ORDER BY created_at DESC, rowid DESC LIMIT ?")
+                                 .arg(QLatin1String(kReturnColumns)));
+                rows.addBindValue(limit);
+            } else {
+                rows.prepare(QStringLiteral("SELECT%1 FROM purchase_returns WHERE purchase_id = ?"
+                                            " ORDER BY created_at DESC, rowid DESC LIMIT ?")
+                                 .arg(QLatin1String(kReturnColumns)));
+                rows.addBindValue(purchaseId);
+                rows.addBindValue(limit);
+            }
+            QJsonArray returns;
+            if (rows.exec()) {
+                while (rows.next())
+                    returns.append(purchaseReturnDocument(db, rows.value(0).toString()));
+            }
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("returns"), returns);
+            writeLine(socket, reply);
+            return;
+        }
+        // A charge on a customer's account, or a payment against it.
+        if (command == QStringLiteral("customer_entry_save")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            QString failure;
+            const QJsonObject entry = saveCustomerEntry(db, request, &failure);
+            QJsonObject reply;
+            if (entry.isEmpty()) {
+                logLine(QStringLiteral("customer entry refused: %1").arg(failure));
+                reply.insert(QStringLiteral("status"), QStringLiteral("refused"));
+                reply.insert(QStringLiteral("reason"), failure);
+            } else {
+                reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+                reply.insert(QStringLiteral("entry"), entry);
+            }
+            writeLine(socket, reply);
+            return;
+        }
+        // Who owes the shop, biggest first: the figure the dashboard says it
+        // cannot state, stated.
+        if (command == QStringLiteral("customer_credit_list")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            QJsonArray owing;
+            int total = 0;
+            QSqlQuery rows(db);
+            if (rows.exec(QStringLiteral(
+                    "SELECT c.customer_id, c.name, c.phone,"
+                    " COALESCE(SUM(CASE WHEN l.kind = 'charge' THEN l.amount_piasters"
+                    " ELSE -l.amount_piasters END), 0) AS owed"
+                    " FROM customers c JOIN customer_ledger l ON l.customer_id = c.customer_id"
+                    " GROUP BY c.customer_id, c.name, c.phone"
+                    " HAVING owed > 0 ORDER BY owed DESC"))) {
+                while (rows.next()) {
+                    QJsonObject customer;
+                    customer.insert(QStringLiteral("customer_id"), rows.value(0).toString());
+                    customer.insert(QStringLiteral("name"), rows.value(1).toString());
+                    customer.insert(QStringLiteral("phone"), rows.value(2).toString());
+                    customer.insert(QStringLiteral("owed_piasters"), rows.value(3).toInt());
+                    owing.append(customer);
+                    total += rows.value(3).toInt();
+                }
+            }
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("customers"), owing);
+            reply.insert(QStringLiteral("total_piasters"), total);
+            writeLine(socket, reply);
+            return;
+        }
+        // Paying a supplier what the shop owes on account.
+        if (command == QStringLiteral("supplier_payment_save")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            QString failure;
+            const QJsonObject written = saveSupplierPayment(db, request, &failure);
+            QJsonObject reply;
+            if (written.isEmpty()) {
+                logLine(QStringLiteral("supplier payment refused: %1").arg(failure));
+                reply.insert(QStringLiteral("status"), QStringLiteral("refused"));
+                reply.insert(QStringLiteral("reason"), failure);
+            } else {
+                reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+                reply.insert(QStringLiteral("payment"), written);
+            }
+            writeLine(socket, reply);
+            return;
+        }
+        // Who the shop owes, biggest first, with the parts of each balance: the
+        // figure the dashboard said it could not state, and the reason for it.
+        if (command == QStringLiteral("supplier_balances")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            QVector<QJsonObject> owingList;
+            int total = 0;
+            QSqlQuery rows(db);
+            if (rows.exec(QStringLiteral("SELECT supplier_id, name, phone FROM suppliers"
+                                         " ORDER BY name COLLATE NOCASE"))) {
+                while (rows.next()) {
+                    const QString supplierId = rows.value(0).toString();
+                    const SupplierAccount account = supplierAccount(db, supplierId);
+                    const int owed =
+                        account.opening + account.unpaid - account.returned - account.paid;
+                    if (owed <= 0)
+                        continue;
+                    QJsonObject supplier;
+                    supplier.insert(QStringLiteral("supplier_id"), supplierId);
+                    supplier.insert(QStringLiteral("name"), rows.value(1).toString());
+                    supplier.insert(QStringLiteral("phone"), rows.value(2).toString());
+                    supplier.insert(QStringLiteral("opening_piasters"), account.opening);
+                    supplier.insert(QStringLiteral("unpaid_piasters"), account.unpaid);
+                    supplier.insert(QStringLiteral("returned_piasters"), account.returned);
+                    supplier.insert(QStringLiteral("paid_since_piasters"), account.paid);
+                    supplier.insert(QStringLiteral("owed_piasters"), owed);
+                    owingList.append(supplier);
+                    total += owed;
+                }
+            }
+            // Biggest first: the shop pays the one that matters most.
+            std::sort(owingList.begin(), owingList.end(),
+                      [](const QJsonObject &a, const QJsonObject &b) {
+                          return a.value(QStringLiteral("owed_piasters")).toInt()
+                                 > b.value(QStringLiteral("owed_piasters")).toInt();
+                      });
+            QJsonArray owing;
+            for (const QJsonObject &supplier : owingList)
+                owing.append(supplier);
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("suppliers"), owing);
+            reply.insert(QStringLiteral("total_piasters"), total);
+            writeLine(socket, reply);
+            return;
+        }
         if (command == QStringLiteral("expense_save")) {
             QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
             QString failure;
@@ -6259,6 +8101,88 @@ private:
             reply.insert(QStringLiteral("reports"), bundle);
             if (!failure.isEmpty())
                 reply.insert(QStringLiteral("warning"), failure);
+            writeLine(socket, reply);
+            return;
+        }
+        if (command == QStringLiteral("overview_charts")) {
+            // The two figures the Overview carries: what was sold on each of the
+            // last days, and the medicines that moved the most. Posted sales
+            // only, and a voided sale counts for nothing because the drawer
+            // never kept that money.
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            const int days = qBound(2, request.value(QStringLiteral("days")).toInt(7), 31);
+            const int top = qBound(1, request.value(QStringLiteral("top")).toInt(5), 10);
+            const QDate today = QDate::currentDate();
+            const QDate first = today.addDays(-(days - 1));
+            const QString from = first.toString(Qt::ISODate);
+            const QString to = today.toString(Qt::ISODate);
+            QJsonObject reply;
+
+            QHash<QString, QPair<int, int>> byDay;
+            QSqlQuery dayQuery(db);
+            dayQuery.prepare(QStringLiteral(
+                "SELECT s.posted_day, COALESCE(SUM(s.total_piasters), 0), COUNT(*)"
+                " FROM sales s"
+                " WHERE s.posted_day >= ? AND s.posted_day <= ?"
+                "   AND NOT EXISTS (SELECT 1 FROM sale_voids v WHERE v.sale_id = s.sale_id)"
+                " GROUP BY s.posted_day"));
+            dayQuery.addBindValue(from);
+            dayQuery.addBindValue(to);
+            if (!dayQuery.exec()) {
+                logLine(QStringLiteral("overview_charts refused: %1").arg(dayQuery.lastError().text()));
+                reply.insert(QStringLiteral("status"), QStringLiteral("refused"));
+                reply.insert(QStringLiteral("reason"), QStringLiteral("read-failed"));
+                writeLine(socket, reply);
+                return;
+            }
+            while (dayQuery.next()) {
+                byDay.insert(dayQuery.value(0).toString(),
+                             qMakePair(dayQuery.value(1).toInt(), dayQuery.value(2).toInt()));
+            }
+            // A day with no sales is a day with a zero, not a missing day: the
+            // series is the window, and the bars keep their places.
+            QJsonArray series;
+            for (QDate day = first; day <= today; day = day.addDays(1)) {
+                const auto hit = byDay.value(day.toString(Qt::ISODate));
+                QJsonObject point;
+                point.insert(QStringLiteral("day"), day.toString(Qt::ISODate));
+                point.insert(QStringLiteral("total_piasters"), hit.first);
+                point.insert(QStringLiteral("sales_count"), hit.second);
+                series.append(point);
+            }
+            reply.insert(QStringLiteral("days"), series);
+
+            QSqlQuery topQuery(db);
+            topQuery.prepare(QStringLiteral(
+                "SELECT l.name_ar, l.name_en, SUM(l.quantity), SUM(l.line_total_piasters)"
+                " FROM sale_lines l JOIN sales s ON s.sale_id = l.sale_id"
+                " WHERE s.posted_day >= ? AND s.posted_day <= ?"
+                "   AND l.kind = 'medicine'"
+                "   AND NOT EXISTS (SELECT 1 FROM sale_voids v WHERE v.sale_id = s.sale_id)"
+                " GROUP BY l.name_ar, l.name_en"
+                " ORDER BY SUM(l.quantity) DESC, SUM(l.line_total_piasters) DESC"
+                " LIMIT ?"));
+            topQuery.addBindValue(from);
+            topQuery.addBindValue(to);
+            topQuery.addBindValue(top);
+            QJsonArray best;
+            if (topQuery.exec()) {
+                while (topQuery.next()) {
+                    QJsonObject item;
+                    item.insert(QStringLiteral("name_ar"), topQuery.value(0).toString());
+                    item.insert(QStringLiteral("name_en"), topQuery.value(1).toString());
+                    item.insert(QStringLiteral("quantity"), topQuery.value(2).toInt());
+                    item.insert(QStringLiteral("total_piasters"), topQuery.value(3).toInt());
+                    best.append(item);
+                }
+            } else {
+                logLine(QStringLiteral("overview_charts best sellers refused: %1")
+                            .arg(topQuery.lastError().text()));
+            }
+            reply.insert(QStringLiteral("best"), best);
+            reply.insert(QStringLiteral("from_day"), from);
+            reply.insert(QStringLiteral("to_day"), to);
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
             writeLine(socket, reply);
             return;
         }
@@ -6687,6 +8611,167 @@ private:
             writeLine(socket, reply);
             return;
         }
+        // A copy of the books the shop can carry off the machine, and the way back
+        // from one. SQLite's VACUUM INTO writes a single clean file with no
+        // write-ahead log hanging off it, so the copy is a whole database the
+        // moment it exists rather than a snapshot waiting for a journal.
+        if (command == QStringLiteral("backup_create")) {
+            QSqlDatabase db = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+            const QString folder = backupFolder(request);
+            if (!QDir().mkpath(folder)) {
+                logLine(QStringLiteral("backup refused: cannot make %1").arg(folder));
+                refuse(socket, QStringLiteral("backup-folder-unwritable"));
+                return;
+            }
+            const QString stamp =
+                QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd-HHmmss"));
+            QString path = QDir(folder).filePath(QStringLiteral("dawak-%1.db").arg(stamp));
+            for (int n = 2; QFile::exists(path); ++n) {
+                path = QDir(folder).filePath(
+                    QStringLiteral("dawak-%1-%2.db").arg(stamp).arg(n));
+            }
+            QSqlQuery copy(db);
+            copy.prepare(QStringLiteral("VACUUM INTO ?"));
+            copy.addBindValue(path);
+            if (!copy.exec()) {
+                logLine(QStringLiteral("backup failed: %1").arg(copy.lastError().text()));
+                refuse(socket, QStringLiteral("backup-failed"));
+                return;
+            }
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("path"), path);
+            reply.insert(QStringLiteral("bytes"), static_cast<double>(QFileInfo(path).size()));
+            reply.insert(QStringLiteral("counts"), databaseCounts(path));
+            logLine(QStringLiteral("backup written to %1").arg(path));
+            writeLine(socket, reply);
+            return;
+        }
+        if (command == QStringLiteral("backup_list")) {
+            const QString folder = backupFolder(request);
+            QJsonArray backups;
+            const QFileInfoList files =
+                QDir(folder).entryInfoList(QStringList() << QStringLiteral("dawak-*.db"),
+                                           QDir::Files, QDir::Time);
+            for (const QFileInfo &file : files) {
+                QJsonObject one;
+                one.insert(QStringLiteral("path"), file.absoluteFilePath());
+                one.insert(QStringLiteral("name"), file.fileName());
+                one.insert(QStringLiteral("bytes"), static_cast<double>(file.size()));
+                one.insert(QStringLiteral("made"),
+                           file.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm")));
+                backups.append(one);
+            }
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("folder"), folder);
+            reply.insert(QStringLiteral("backups"), backups);
+            writeLine(socket, reply);
+            return;
+        }
+        // What a file holds, read without touching anything: the shop is shown
+        // the sales and medicines inside a copy before it is asked whether to go
+        // back to it, so the answer is given to a question that has numbers in it.
+        if (command == QStringLiteral("backup_inspect")) {
+            const QString path = request.value(QStringLiteral("path")).toString().trimmed();
+            QJsonObject reply;
+            if (path.isEmpty() || !QFileInfo(path).isFile()) {
+                refuse(socket, QStringLiteral("unknown-backup"));
+                return;
+            }
+            const QJsonObject counts = databaseCounts(path);
+            if (counts.isEmpty()) {
+                refuse(socket, QStringLiteral("backup-unreadable"));
+                return;
+            }
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("path"), path);
+            reply.insert(QStringLiteral("bytes"), static_cast<double>(QFileInfo(path).size()));
+            reply.insert(QStringLiteral("made"),
+                         QFileInfo(path).lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm")));
+            reply.insert(QStringLiteral("counts"), counts);
+            writeLine(socket, reply);
+            return;
+        }
+        // Going back to a backup replaces the shop's books, so the file is read
+        // before the live database is touched: one that will not open, or that
+        // fails SQLite's own integrity check, or that has no sales table in it, is
+        // not a reason to overwrite anything. What is on the machine now is kept
+        // as well, so a restore the shop did not mean can be undone the same way.
+        if (command == QStringLiteral("backup_restore")) {
+            const QString path = request.value(QStringLiteral("path")).toString().trimmed();
+            if (path.isEmpty() || !QFileInfo(path).isFile()) {
+                refuse(socket, QStringLiteral("unknown-backup"));
+                return;
+            }
+            QString trouble;
+            {
+                const QString name = QStringLiteral("dawak-restore-probe");
+                QSqlDatabase probe = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
+                probe.setDatabaseName(path);
+                probe.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+                if (!probe.open()) {
+                    trouble = QStringLiteral("backup-unreadable");
+                } else {
+                    QSqlQuery check(probe);
+                    if (!check.exec(QStringLiteral("PRAGMA integrity_check")) || !check.next()
+                        || check.value(0).toString() != QStringLiteral("ok")) {
+                        trouble = QStringLiteral("backup-damaged");
+                    } else if (!check.exec(QStringLiteral(
+                                   "SELECT count(*) FROM sqlite_master WHERE type='table'"
+                                   " AND name='sales'"))
+                               || !check.next() || check.value(0).toInt() == 0) {
+                        trouble = QStringLiteral("backup-not-dawak");
+                    }
+                    probe.close();
+                }
+            }
+            // The probe is closed and out of scope before the connection is
+            // dropped: removing a connection that still holds a query leaves
+            // SQLite's own handle behind and warns on the next open.
+            QSqlDatabase::removeDatabase(QStringLiteral("dawak-restore-probe"));
+            if (!trouble.isEmpty()) {
+                logLine(QStringLiteral("restore refused: %1 (%2)").arg(trouble, path));
+                refuse(socket, trouble);
+                return;
+            }
+            const QJsonObject wanted = databaseCounts(path);
+            const QString livePath = QDir(g_dataDir).filePath(QStringLiteral("dawak.db"));
+            const QString keep = QDir(g_dataDir).filePath(
+                QStringLiteral("dawak-before-restore-%1.db")
+                    .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd-HHmmss"))));
+            {
+                QSqlDatabase live = QSqlDatabase::database(QStringLiteral("dawak-writable"));
+                live.close();
+            }
+            QSqlDatabase::removeDatabase(QStringLiteral("dawak-writable"));
+            QFile::remove(livePath + QStringLiteral("-wal"));
+            QFile::remove(livePath + QStringLiteral("-shm"));
+            const bool kept = QFile::copy(livePath, keep);
+            if (!QFile::remove(livePath) || !QFile::copy(path, livePath)) {
+                if (kept) {
+                    QFile::remove(livePath);
+                    QFile::copy(keep, livePath);
+                }
+                openDatabase();
+                logLine(QStringLiteral("restore failed while copying %1").arg(path));
+                refuse(socket, QStringLiteral("restore-failed"));
+                return;
+            }
+            if (!openDatabase()) {
+                refuse(socket, QStringLiteral("restore-reopen-failed"));
+                return;
+            }
+            QJsonObject reply;
+            reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
+            reply.insert(QStringLiteral("path"), path);
+            reply.insert(QStringLiteral("kept"), kept ? keep : QString());
+            reply.insert(QStringLiteral("counts"), databaseCounts(livePath));
+            reply.insert(QStringLiteral("asked_for"), wanted);
+            logLine(QStringLiteral("restored from %1").arg(path));
+            writeLine(socket, reply);
+            return;
+        }
         if (command != QStringLiteral("ping")) {
             logLine(QStringLiteral("refused a client on %1: unknown command %2").arg(peer, command));
             refuse(socket, QStringLiteral("unknown-command"));
@@ -6724,6 +8809,7 @@ private:
 };
 
 } // namespace
+
 
 int main(int argc, char *argv[])
 {

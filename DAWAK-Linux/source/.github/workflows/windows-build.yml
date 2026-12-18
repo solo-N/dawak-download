@@ -1,0 +1,351 @@
+name: windows-build
+
+on:
+  push:
+    branches: [main, 'ci-proof/**']
+  workflow_dispatch:
+    inputs:
+      dump_image:
+        description: 'Print the screenshot as base64 in the job summary (for reading the image without a signed-in download)'
+        type: boolean
+        default: false
+
+permissions:
+  # The folder is committed to a branch of this same private repository, so the
+  # deploy key can fetch it instead of a web page handing it over.
+  contents: write
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      # One machine, one folder: the 32-bit build runs on a 64-bit Windows as
+      # well as a 32-bit one, so there is no reason to pay for a second machine
+      # on every run. The 64-bit entry stays here, commented, because a 64-bit
+      # build is a one-line change if it is ever wanted again.
+      matrix:
+        include:
+          - arch: x86
+            cmake_platform: Win32
+          # - arch: x64
+          #   cmake_platform: x64
+    steps:
+      # A marker before anything else. A run refused over minutes never runs a
+      # single step, so no marker appears and the silence itself says why; a run
+      # that starts leaves this line on the branch within a minute. That is the
+      # difference between the account and the work, written down as a fact.
+      - name: Mark the run on the folder branch
+        shell: pwsh
+        run: |
+          $branch = "build/x86"
+          $remote = "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          $dir = Join-Path $env:RUNNER_TEMP "marker"
+          git clone --depth 1 --branch $branch $remote $dir
+          if ($LASTEXITCODE -ne 0) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            git -C $dir init
+            git -C $dir remote add origin $remote
+            git -C $dir checkout -b $branch
+          }
+          $line = "run ${{ github.run_number }} started ${{ github.event.head_commit.timestamp }} on $env:RUNNER_NAME for ${{ github.sha }}"
+          Set-Content -Path (Join-Path $dir "RUN-STARTED.txt") -Value $line
+          git -C $dir add -A
+          git -C $dir -c user.name="dawak build" -c user.email="dawak-build@users.noreply.github.com" commit -m "run ${{ github.run_number }}: started"
+          if ($LASTEXITCODE -ne 0) { Write-Host "nothing new to commit" }
+          git -C $dir push origin $branch
+          if ($LASTEXITCODE -ne 0) { throw "the start marker could not be pushed: $LASTEXITCODE" }
+
+      - uses: actions/checkout@v4
+
+      - name: Cache the Qt source archives named by the lock
+        uses: actions/cache@v4
+        with:
+          path: .cache/qt-src
+          key: qt-src-${{ hashFiles('build-inputs.lock') }}
+
+      - name: Verify the build inputs against the lock
+        shell: pwsh
+        run: |
+          $modules = 'Core,Gui,Widgets,Sql,Network,PrintSupport,Svg'
+          python tools/verify-inputs.py --lock build-inputs.lock --modules $modules --mode fetch --cache .cache/qt-src --report build-inputs-report.json
+          if ($LASTEXITCODE -ne 0) { throw "build inputs do not match the lock" }
+
+      - name: Prove the build refuses a corrupted lock
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'corrupt-lock'
+          if (Test-Path $scratch) { Remove-Item $scratch -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $scratch | Out-Null
+          $corrupt = Join-Path $scratch 'build-inputs.lock'
+          (Get-Content build-inputs.lock -Raw) -replace '712cd76e0a622316', '712cd76e0a622317' |
+            Set-Content -Path $corrupt -NoNewline
+          $modules = 'Core,Gui,Widgets,Sql,Network,PrintSupport,Svg'
+          python tools/verify-inputs.py --lock $corrupt --modules $modules --mode cache --cache .cache/qt-src
+          $verifierExit = $LASTEXITCODE
+          $LASTEXITCODE = 0
+          if ($verifierExit -eq 0) { throw "the verifier accepted a corrupted lock; it must not" }
+          Write-Host "verifier rejected the corrupted lock, as it should (exit $verifierExit)"
+          cmake -S . -B (Join-Path $scratch 'build') -G "Visual Studio 17 2022" -A x64 `
+                -DDAWAK_LOCK_FILE="$corrupt" `
+                -DDAWAK_INPUTS_MODE=cache `
+                -DDAWAK_INPUTS_CACHE="$env:GITHUB_WORKSPACE/.cache/qt-src" 2>&1 | Out-String | Write-Host
+          $cmakeExit = $LASTEXITCODE
+          $LASTEXITCODE = 0
+          if ($cmakeExit -eq 0) { throw "configure accepted a corrupted lock; the build must refuse to run" }
+          Write-Host "configure refused the corrupted lock, as it should (exit $cmakeExit)"
+          exit 0
+
+      - name: Restore the compiled Qt baseline
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/qt-prefix
+          key: qt-build-${{ matrix.arch }}-${{ hashFiles('build-inputs.lock') }}
+
+      - name: Set up MSVC 2019 (v142)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+          toolset: 14.29
+
+      - name: Show the toolchain and require v142
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Write-Host "visual studio: $vsPath"
+          $tools = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory | Select-Object -ExpandProperty Name
+          Write-Host ("MSVC toolset folders: " + ($tools -join ', '))
+          $v142 = $tools | Where-Object { $_ -like '14.2*' } | Select-Object -First 1
+          if (-not $v142) {
+            throw "MSVC 2019 (v142) is not installed on this runner; refusing to build with a different compiler. Found: $($tools -join ', ')"
+          }
+          Write-Host "using v142 (MSVC 2019): $v142 for ${{ matrix.arch }}"
+          "EXPECTED_MSVC=192" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Qt 5.15.3 from the locked sources
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        timeout-minutes: 180
+        run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $srcCache = Join-Path $env:GITHUB_WORKSPACE '.cache\qt-src'
+          $prefix = Join-Path $env:GITHUB_WORKSPACE '.cache\qt-prefix'
+          $work = Join-Path $env:GITHUB_WORKSPACE '.cache\qt-work'
+          New-Item -ItemType Directory -Force -Path $prefix, $work | Out-Null
+          $lock = Get-Content (Join-Path $env:GITHUB_WORKSPACE 'build-inputs.lock') -Raw | ConvertFrom-Json
+          foreach ($source in $lock.qt.sources) {
+            $archive = Join-Path $srcCache ("{0}-{1}.tar.gz" -f $source.module, $source.commit)
+            if (-not (Test-Path $archive)) { throw "missing locked archive $archive" }
+            Write-Host "extracting $($source.module)"
+            tar -xzf $archive -C $work
+          }
+          $qtbase = Get-ChildItem $work -Directory -Filter 'qtbase-*' | Select-Object -First 1
+          if (-not $qtbase) { throw "qtbase sources not found after extraction" }
+
+          Write-Host "configuring qtbase for ${{ matrix.arch }}"
+          $qtBuild = Join-Path $work 'qtbase-build'
+          New-Item -ItemType Directory -Force -Path $qtBuild | Out-Null
+          Push-Location $qtBuild
+          & "$($qtbase.FullName)\configure.bat" -opensource -confirm-license -release `
+              -prefix $prefix -platform win32-msvc -nomake examples -nomake tests `
+              -cmake-generator Ninja
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qtbase configure exited with $LASTEXITCODE" }
+          Write-Host "building qtbase"
+          cmake --build . --parallel 2
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qtbase build exited with $LASTEXITCODE" }
+          cmake --install .
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qtbase install exited with $LASTEXITCODE" }
+          Pop-Location
+
+          $qtsvg = Get-ChildItem $work -Directory -Filter 'qtsvg-*' | Select-Object -First 1
+          if ($qtsvg) {
+            Write-Host "building qtsvg"
+            $svgBuild = Join-Path $work 'qtsvg-build'
+            New-Item -ItemType Directory -Force -Path $svgBuild | Out-Null
+            Push-Location $svgBuild
+            & "$prefix\bin\qmake.exe" "$($qtsvg.FullName)\qtsvg.pro"
+            if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qtsvg qmake exited with $LASTEXITCODE" }
+            nmake
+            if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qtsvg build exited with $LASTEXITCODE" }
+            nmake install
+            if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qtsvg install exited with $LASTEXITCODE" }
+            Pop-Location
+          }
+
+          $sw.Stop()
+          "QT_BUILD_SECONDS=$([int]$sw.Elapsed.TotalSeconds)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Qt built from source in $([int]$sw.Elapsed.TotalSeconds) seconds"
+          & "$prefix\bin\qmake.exe" -v
+
+      - name: Report the Qt cache state
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:GITHUB_WORKSPACE '.cache\qt-prefix'
+          if (-not (Test-Path (Join-Path $prefix 'bin\qmake.exe'))) {
+            throw "no compiled Qt in $prefix; the cache restore and the source build both failed to produce one"
+          }
+          & "$prefix\bin\qmake.exe" -v
+          "QT_CACHE_HIT=${{ steps.qt-cache.outputs.cache-hit }}" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "cache hit: ${{ steps.qt-cache.outputs.cache-hit }}"
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:GITHUB_WORKSPACE '.cache\qt-prefix'
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          cmake -S . -B build -G "Visual Studio 17 2022" -A ${{ matrix.cmake_platform }} -T v142 `
+                -DCMAKE_PREFIX_PATH="$prefix" `
+                -DDAWAK_INPUTS_MODE=cache `
+                -DDAWAK_INPUTS_CACHE="$env:GITHUB_WORKSPACE/.cache/qt-src"
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          $sw.Stop()
+          "CONFIGURE_SECONDS=$([int]$sw.Elapsed.TotalSeconds)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          $sw.Stop()
+          "BUILD_SECONDS=$([int]$sw.Elapsed.TotalSeconds)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Verify the compiler that actually built it
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem build\CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1
+          if (-not $f) { throw "no CMakeCXXCompiler.cmake; the build did not configure" }
+          $ver = (Select-String -Path $f.FullName -Pattern 'set\(CMAKE_CXX_COMPILER_VERSION "([^"]+)"').Matches.Groups[1].Value
+          if (-not $ver) { throw "could not read CMAKE_CXX_COMPILER_VERSION" }
+          $parts = $ver.Split('.')
+          $msvc = $parts[0] + $parts[1]
+          Write-Host "compiler version: $ver (MSVC $msvc) for ${{ matrix.arch }}"
+          if (-not $msvc.StartsWith($env:EXPECTED_MSVC)) {
+            throw "toolset mismatch: expected MSVC $env:EXPECTED_MSVC but the build used MSVC $msvc"
+          }
+
+      - name: Run the test suite
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_SCALE_FACTOR: '1'
+        run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          ctest --test-dir build -C Release --output-on-failure | Tee-Object -FilePath ctest-output.txt
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          "TEST_SECONDS=$([int]$sw.Elapsed.TotalSeconds)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if ($code -ne 0) {
+            $log = Join-Path $env:GITHUB_WORKSPACE 'build\selftest\selftest.log'
+            if (Test-Path $log) {
+              Write-Host '--- selftest.log ---'
+              Get-Content $log | ForEach-Object { Write-Host $_ }
+            }
+            throw "the test suite failed with exit code $code"
+          }
+
+      - name: Package the runnable folder
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:GITHUB_WORKSPACE '.cache\qt-prefix'
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist\dawak-${{ matrix.arch }}"
+          if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+          cmake --install build --config Release --prefix $dist
+          if ($LASTEXITCODE -ne 0) { throw "cmake --install exited with $LASTEXITCODE" }
+          & "$prefix\bin\windeployqt.exe" --release --no-translations --dir $dist "$dist\dawak_gui.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt exited with $LASTEXITCODE" }
+          Copy-Item "$prefix\bin\Qt5Core.dll" $dist -Force
+          # windeployqt only deploys the plugins it can see referenced, and
+          # nothing names the offscreen plugin, so it is copied by hand: the
+          # tests run with QT_QPA_PLATFORM=offscreen. Do not delete it.
+          $plugins = Join-Path $dist 'platforms'
+          New-Item -ItemType Directory -Force -Path $plugins | Out-Null
+          Copy-Item "$prefix\plugins\platforms\qoffscreen.dll" $plugins -Force
+          Get-ChildItem $dist | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          Compress-Archive -Path "$dist\*" -DestinationPath "$env:GITHUB_WORKSPACE\dawak-${{ matrix.arch }}.zip" -Force
+
+      # The folder goes into a branch of its own in this repository, so it can be
+      # fetched with the key that already pushes here. Nothing leaves the private
+      # repository and nothing becomes public. The commit message carries the run
+      # number, so a stale folder is obvious at a glance.
+      - name: Commit the folder to its own branch
+        shell: pwsh
+        run: |
+          $branch = "build/x86"
+          $remote = "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          $dir = Join-Path $env:RUNNER_TEMP "folder-branch"
+          git clone --depth 1 --branch $branch $remote $dir
+          if ($LASTEXITCODE -ne 0) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            git -C $dir init
+            git -C $dir remote add origin $remote
+            git -C $dir checkout -b $branch
+          }
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "dawak-x86.zip") (Join-Path $dir "dawak-x86.zip") -Force
+          $note = @(
+            "run ${{ github.run_number }}",
+            "commit ${{ github.sha }}",
+            "architecture x86",
+            "tests passed",
+            "packaged ${{ github.event.head_commit.timestamp }}"
+          )
+          Set-Content -Path (Join-Path $dir "BUILD.txt") -Value $note
+          git -C $dir add -A
+          git -C $dir -c user.name="dawak build" -c user.email="dawak-build@users.noreply.github.com" commit -m "run ${{ github.run_number }}: the 32-bit folder, tests passed"
+          if ($LASTEXITCODE -ne 0) { Write-Host "nothing new to commit" }
+          git -C $dir push origin $branch
+          if ($LASTEXITCODE -ne 0) { throw "pushing the folder branch failed with $LASTEXITCODE" }
+
+      - name: Upload the runnable build
+        uses: actions/upload-artifact@v4
+        with:
+          name: dawak-win-${{ matrix.arch }}
+          path: dawak-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dawak-evidence-${{ matrix.arch }}
+          path: |
+            build-inputs.lock
+            build-inputs-report.json
+            ctest-output.txt
+            build/selftest/selftest.log
+            build/selftest/selftest-screenshot.png
+          if-no-files-found: warn
+
+      - name: Write the job summary
+        if: always()
+        shell: pwsh
+        run: |
+          $lines = @()
+          $lines += "## Windows ${{ matrix.arch }}"
+          $lines += ""
+          $lines += "| Step | Seconds |"
+          $lines += "| --- | --- |"
+          $lines += "| Qt from source | $($env:QT_BUILD_SECONDS ?? 'cache hit') |"
+          $lines += "| Configure | $($env:CONFIGURE_SECONDS) |"
+          $lines += "| Build | $($env:BUILD_SECONDS) |"
+          $lines += "| Tests | $($env:TEST_SECONDS) |"
+          $lines += ""
+          $lines += "Qt cache: $($env:QT_CACHE_HIT)"
+          $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $ctest = Join-Path $env:GITHUB_WORKSPACE 'ctest-output.txt'
+          if (Test-Path $ctest) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```' -Encoding utf8
+            Get-Content $ctest | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```' -Encoding utf8
+          }
+          $log = Join-Path $env:GITHUB_WORKSPACE 'build\selftest\selftest.log'
+          if (Test-Path $log) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Smoke test log" -Encoding utf8
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```' -Encoding utf8
+            Get-Content $log | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```' -Encoding utf8
+          }

@@ -260,8 +260,8 @@ int main(int argc, char *argv[])
           field(afterRestart, "shop_name"));
     const QJsonObject ping = exchange(dataDir, token, QStringLiteral("ping"), QJsonObject(),
                                       &error);
-    check(ping.value(QStringLiteral("schema_version")).toInt() == 21,
-          "the schema is at version 21",
+    check(ping.value(QStringLiteral("schema_version")).toInt() == 26,
+          "the schema is at version 26",
           QString::number(ping.value(QStringLiteral("schema_version")).toInt()));
 
     service.terminate();

@@ -1,0 +1,30 @@
+name: probe
+
+# The smallest job that can tell an account refusal from a broken workflow file.
+# A workflow that does not parse never starts a job, runs no step and writes
+# nothing, which looks exactly like a run refused at the door. This one has no
+# matrix, no Qt and no build: if its line appears, the account runs jobs.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write a line to its own branch
+        run: |
+          git config user.name "dawak probe"
+          git config user.email "dawak-probe@users.noreply.github.com"
+          git checkout --orphan probe/last-run
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          printf 'run %s started %s on %s for %s\n' \
+            "$GITHUB_RUN_NUMBER" "$(date -u +%FT%TZ)" "$RUNNER_NAME" "$GITHUB_SHA" > PROBE.txt
+          git add PROBE.txt
+          git commit -m "run $GITHUB_RUN_NUMBER: probe"
+          git push origin probe/last-run
