@@ -12,9 +12,9 @@ one shared library.
 
 ### بالعربية
 
-البرنامج مكتوب بـ C++ مع Qt 5.15. البناء يحتاج إلى Qt 5.15 (الوحدات: Core وGui
-وWidgets وSql وNetwork وPrintSupport وSvg)، وإلى CMake 3.16 أو أحدث، وإلى مترجم
-يدعم C++17.
+البرنامج مكتوب بـ C++ مع Qt 5.15. البناء يحتاج إلى Qt 5.15 مع الوحدات
+`Core, Gui, Widgets, Sql, Network, PrintSupport, Svg`، وإلى CMake 3.16 أو أحدث،
+وإلى مترجم يدعم C++17.
 
     cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/المسار/إلى/Qt/5.15.2/gcc_64
     cmake --build build-linux -j4
