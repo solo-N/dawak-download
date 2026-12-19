@@ -1,6 +1,9 @@
-cmake_minimum_required(VERSION 3.16)
+# 3.19, not 3.16: this file reads the lock with string(JSON), which is 3.19
+# and later. Declaring 3.16 let an older CMake accept the project and then fail
+# on a command it never had.
+cmake_minimum_required(VERSION 3.19)
 
-project(dawak VERSION 0.1.1 LANGUAGES CXX)
+project(dawak VERSION 0.1.2 LANGUAGES CXX)
 
 # --- shared build settings, in one place -------------------------------------
 # Every target gets these through dawák_common_settings(); nothing sets its own.
@@ -34,6 +37,17 @@ set(DAWAK_INPUTS_MODE "structure" CACHE STRING "How hard to verify build-inputs.
 set(DAWAK_INPUTS_CACHE "${CMAKE_BINARY_DIR}/qt-src" CACHE PATH "Where the Qt source archives named by the lock are kept")
 set(DAWAK_QT_MODULES Core Gui Widgets Sql Network PrintSupport Svg)
 string(REPLACE ";" "," DAWAK_QT_MODULES_CSV "${DAWAK_QT_MODULES}")
+
+# A lock that is not there is a missing file, not a parsing accident: say that,
+# with the path, before anything tries to read it. This is the first thing a
+# person meets when the source folder was copied without its lock, and the
+# sentence has to tell them what to put back.
+if(NOT EXISTS "${DAWAK_LOCK_FILE}")
+    message(FATAL_ERROR
+        "build-inputs.lock is not in ${CMAKE_CURRENT_SOURCE_DIR}.\n"
+        "This build checks what it is built from against that file, so it stops here rather than guess.\n"
+        "Copy build-inputs.lock from the source repository into that folder, or point DAWAK_LOCK_FILE at it, and configure again.")
+endif()
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 execute_process(
@@ -122,15 +136,28 @@ target_include_directories(dawak_domain PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/incl
 dawak_common_settings(dawak_domain)
 
 # The window. WIN32 subsystem, so it has no console of its own.
-add_executable(dawak_gui WIN32 src/app/main_gui.cpp)
+add_executable(dawak_gui WIN32
+    src/app/main_gui.cpp
+    src/data_location.cpp
+    # Printing belongs to the window: the data service never prints.
+    src/printing/receipt_bitmap.cpp
+    src/printing/escpos_encoder.cpp
+    src/printing/qt_receipt_printer.cpp
+    src/printing/windows_raw_spooler.cpp)
 # Network, for the local socket to the service. Never Qt5::Sql: the window has
 # no database handle, and a test asserts the built binary cannot reach SQL.
-target_link_libraries(dawak_gui PRIVATE dawak_domain Qt5::Widgets Qt5::Network)
+target_link_libraries(dawak_gui PRIVATE dawak_domain Qt5::Widgets Qt5::Network Qt5::PrintSupport)
+# The raw route talks to the Windows spooler itself; every other platform
+# compiles the same file with a refusal in it instead.
+if(WIN32)
+    target_link_libraries(dawak_gui PRIVATE winspool)
+endif()
 dawak_common_settings(dawak_gui)
 dawak_version_resource(dawak_gui "dawak_gui.exe" "DAWAK desktop - window")
 
 # The data service. Console subsystem today; it becomes the service later.
-add_executable(dawak_data src/service/main_data.cpp src/service/catalogue_import.cpp)
+add_executable(dawak_data src/service/main_data.cpp src/service/catalogue_import.cpp
+                                 src/data_location.cpp)
 # This is the only target that links Qt's SQL module, and the only process that
 # opens the database for writing.
 target_link_libraries(dawak_data PRIVATE dawak_domain Qt5::Core Qt5::Sql Qt5::Network)
@@ -172,6 +199,23 @@ if(BUILD_TESTING)
     target_link_libraries(counts_test PRIVATE Qt5::Core)
     dawak_common_settings(counts_test)
     add_test(NAME wording.counts COMMAND counts_test)
+
+    # Printing, checked where it can be checked: the dots and the bytes, on a
+    # machine with no printer and no Windows.
+    add_executable(printing_bitmap_test tests/printing/receipt_bitmap_test.cpp
+                                       src/printing/receipt_bitmap.cpp)
+    target_include_directories(printing_bitmap_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(printing_bitmap_test PRIVATE Qt5::Gui)
+    dawak_common_settings(printing_bitmap_test)
+    add_test(NAME printing.bitmap COMMAND printing_bitmap_test)
+
+    add_executable(printing_escpos_test tests/printing/escpos_encoder_test.cpp
+                                       src/printing/escpos_encoder.cpp
+                                       src/printing/receipt_bitmap.cpp)
+    target_include_directories(printing_escpos_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(printing_escpos_test PRIVATE Qt5::Gui)
+    dawak_common_settings(printing_escpos_test)
+    add_test(NAME printing.escpos COMMAND printing_escpos_test)
 
     add_test(NAME targets.gui_starts
              COMMAND ${CMAKE_COMMAND}

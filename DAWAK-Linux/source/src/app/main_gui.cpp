@@ -87,6 +87,14 @@
 #include <QToolButton>
 #include <QElapsedTimer>
 #include <QFileDialog>
+#include <QSettings>
+
+#include "dawak/data_location.h"
+#include "dawak/printing/escpos_encoder.h"
+#include "dawak/printing/qt_receipt_printer.h"
+#include "dawak/printing/receipt_bitmap.h"
+#include "dawak/printing/receipt_print_types.h"
+#include "dawak/printing/windows_raw_spooler.h"
 #include <QFileSystemModel>
 #include <QIdentityProxyModel>
 #include <QTreeView>
@@ -2807,7 +2815,11 @@ bool writeReceiptPdf(const QString &path, const QJsonObject &sale, const QFont &
     const int dpi = 300;
     const double widthMm = double(designPaperMm(g_receiptDesign));
     const double marginMm = 6.0;
-    const int widthPx = int(widthMm / 25.4 * dpi);
+    // The width the receipt is drawn in, which is the page minus its margins -
+    // not the roll's width. Measuring on the roll and painting inside the
+    // margins wrapped the lines at one width and drew them at another, so the
+    // page height and the text disagreed about how long the receipt was.
+    const int widthPx = int((widthMm - 2 * marginMm) / 25.4 * dpi);
 
     // Measure first, on a throwaway image of the same pixel width.
     QImage probe(widthPx, 200, QImage::Format_ARGB32_Premultiplied);
@@ -2829,7 +2841,7 @@ bool writeReceiptPdf(const QString &path, const QJsonObject &sale, const QFont &
         *error = QStringLiteral("the PDF could not be started");
         return false;
     }
-    drawReceipt(painter, writer.width(), sale, baseFont, g_receiptDesign);
+    drawReceipt(painter, widthPx, sale, baseFont, g_receiptDesign);
     painter.end();
     return true;
 }
@@ -2850,6 +2862,167 @@ QImage renderReceiptPreview(const QJsonObject &sale, const QFont &baseFont,
     sheet.fill(Qt::white);
     QPainter painter(&sheet);
     drawReceipt(painter, widthPx, sale, baseFont, design);
+    painter.end();
+    return sheet;
+}
+
+// --- the printer, as this computer has it -----------------------------------
+//
+// The queue name, the width of the print head and the command set belong to one
+// machine in one shop. They are kept in this program's own settings file, never
+// in the pharmacy's records: a backup carried to another computer must not
+// bring a printer with it.
+namespace {
+
+QSettings printerSettings()
+{
+    return QSettings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("DAWAK"),
+                     QStringLiteral("printer"));
+}
+
+} // namespace
+
+dawak::printing::PrinterProfile loadPrinterProfile()
+{
+    using namespace dawak::printing;
+    QSettings settings = printerSettings();
+    PrinterProfile profile;
+    profile.backend = settings.value(QStringLiteral("backend")).toString() == QLatin1String("escpos")
+                          ? Backend::EscPosRaw
+                          : Backend::WindowsDriver;
+    profile.queueName = settings.value(QStringLiteral("queue")).toString();
+    profile.paper = settings.value(QStringLiteral("paper")).toString() == QLatin1String("58")
+                        ? PaperWidth::Mm58
+                        : PaperWidth::Mm80;
+    profile.resolutionDpi = settings.value(QStringLiteral("dpi"), 203).toInt();
+    // No default width: a number invented here would be this printer's width
+    // pretended onto another one, and a wrong width clips the price column.
+    profile.printableDots = settings.value(QStringLiteral("dots"), 0).toInt();
+    profile.raster = settings.value(QStringLiteral("raster")).toString() == QLatin1String("escstar")
+                         ? RasterCommand::EscStar
+                         : RasterCommand::GsV0;
+    const QString cut = settings.value(QStringLiteral("cut")).toString();
+    profile.cut = cut == QLatin1String("full")      ? CutMode::Full
+                  : cut == QLatin1String("partial") ? CutMode::Partial
+                                                    : CutMode::None;
+    profile.feedLines = settings.value(QStringLiteral("feed"), 3).toInt();
+    profile.threshold = settings.value(QStringLiteral("threshold"), 160).toInt();
+    return profile;
+}
+
+void savePrinterProfile(const dawak::printing::PrinterProfile &profile)
+{
+    using namespace dawak::printing;
+    QSettings settings = printerSettings();
+    settings.setValue(QStringLiteral("backend"),
+                      profile.backend == Backend::EscPosRaw ? QStringLiteral("escpos")
+                                                            : QStringLiteral("driver"));
+    settings.setValue(QStringLiteral("queue"), profile.queueName);
+    settings.setValue(QStringLiteral("paper"),
+                      profile.paper == PaperWidth::Mm58 ? QStringLiteral("58") : QStringLiteral("80"));
+    settings.setValue(QStringLiteral("dpi"), profile.resolutionDpi);
+    settings.setValue(QStringLiteral("dots"), profile.printableDots);
+    settings.setValue(QStringLiteral("raster"),
+                      profile.raster == RasterCommand::EscStar ? QStringLiteral("escstar")
+                                                               : QStringLiteral("gsv0"));
+    settings.setValue(QStringLiteral("cut"),
+                      profile.cut == CutMode::Full      ? QStringLiteral("full")
+                      : profile.cut == CutMode::Partial ? QStringLiteral("partial")
+                                                        : QStringLiteral("none"));
+    settings.setValue(QStringLiteral("feed"), profile.feedLines);
+    settings.setValue(QStringLiteral("threshold"), profile.threshold);
+    settings.sync();
+}
+
+// One drawing, two routes: whichever backend is configured, the paper carries
+// the same picture. There is no fallback between them - a failure on one is a
+// failure, because the spooler may already hold the job.
+dawak::printing::PrintOutcome printImage(const QImage &image,
+                                         const dawak::printing::PrinterProfile &profile,
+                                         const QString &documentName)
+{
+    using namespace dawak::printing;
+    PrintOutcome outcome;
+    outcome.backend = profile.backend;
+    // The width of the head comes first, for both routes. It is the one number
+    // that decides whether the receipt fits on the paper, it is in the printer's
+    // manual, and a program that invents it prints a receipt with its price
+    // column cut off.
+    if (profile.printableDots <= 0) {
+        outcome.errorCode = QStringLiteral("printer-width-unknown");
+        outcome.errorText =
+            S("لم يُكتب عرض رأس الطابعة في الإعدادات، فلا يُطبع شيء. اكتبه من دليل الطابعة.",
+              "The printer's printable width is not set in Settings, so nothing was printed. "
+              "Take the number from the printer's manual.");
+        return outcome;
+    }
+    if (image.isNull()) {
+        outcome.errorCode = QStringLiteral("receipt-empty");
+        outcome.errorText = S("لم يُرسم الإيصال.", "The receipt was not drawn.");
+        return outcome;
+    }
+    if (profile.backend == Backend::WindowsDriver)
+        return printReceiptWithDriver(image, profile, documentName);
+
+    const MonoBitmap bitmap = toMonoBitmap(image, profile.threshold);
+    QString errorCode;
+    const QByteArray bytes = encodeRasterReceipt(bitmap, profile, &errorCode);
+    if (bytes.isEmpty()) {
+        outcome.errorCode = errorCode;
+        outcome.errorText =
+            errorCode == QLatin1String("printer-width-unknown")
+                ? S("لم يُكتب عرض رأس الطابعة في الإعدادات، فلا يُطبع شيء.",
+                    "The printer's printable width is not set, so nothing was printed.")
+            : errorCode == QLatin1String("receipt-wider-than-printer")
+                ? S("الإيصال أعرض من الطابعة. لم يُرسل شيء.",
+                    "The receipt is wider than the printer. Nothing was sent.")
+                : S("لم يُجهَّز الإيصال للطابعة.", "The receipt could not be prepared for the printer.");
+        return outcome;
+    }
+    return sendRawToQueue(bytes, profile.queueName);
+}
+
+// The receipt as the printer will burn it: drawn at the head's own dot width,
+// so one drawn pixel is one printed dot and the text keeps the size it has on
+// the paper. A profile with no width draws nothing and says why.
+QImage renderReceiptForPrinter(const QJsonObject &sale, const QFont &font,
+                               const dawak::printing::PrinterProfile &profile)
+{
+    if (profile.printableDots <= 0)
+        return QImage();
+    return renderReceiptPreview(sale, font, g_receiptDesign, profile.printableDots);
+}
+
+// A small receipt-shaped test: the shop's own name, Arabic beside Latin digits,
+// so a first print proves the shaping and the order on the paper before a
+// customer's receipt is trusted to it.
+QImage renderTestReceipt(const QFont &font, const dawak::printing::PrinterProfile &profile)
+{
+    if (profile.printableDots <= 0)
+        return QImage();
+    const int width = profile.printableDots;
+    QImage sheet(width, 220, QImage::Format_ARGB32_Premultiplied);
+    sheet.fill(Qt::white);
+    QPainter painter(&sheet);
+    QFont big = font;
+    big.setPixelSize(qMax(10, width / 22));
+    big.setBold(true);
+    QFont smallFont = font;
+    smallFont.setPixelSize(qMax(9, width / 30));
+    int y = 8;
+    auto line = [&](const QString &text, const QFont &f, bool centre) {
+        painter.setFont(f);
+        painter.setPen(Qt::black);
+        const QRect box(4, y, width - 8, f.pixelSize() * 2);
+        painter.drawText(box, (centre ? Qt::AlignHCenter : Qt::AlignLeft) | Qt::AlignTop, text);
+        y += f.pixelSize() * 2;
+    };
+    line(g_shop.name.isEmpty() ? S("صيدلية", "Pharmacy") : g_shop.name, big, true);
+    line(S("اختبار الطباعة", "Printing test"), smallFont, true);
+    line(S("دواء تجريبي 1 × 9.00 ج.م", "Test item 1 × 9.00 EGP"), smallFont, false);
+    line(S("الإجمالي 9.00 ج.م", "Total 9.00 EGP"), smallFont, false);
+    line(QStringLiteral("DAWAK %1").arg(QString::fromStdString(dawak::domain::version_string())),
+         smallFont, true);
     painter.end();
     return sheet;
 }
@@ -7798,6 +7971,22 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
     invoiceButton->setShortcut(QKeySequence(Qt::Key_F6));
     invoiceButton->setVisible(false);
     actionLayout->addWidget(invoiceButton, 0);
+
+    // Paper, not a file. Printing is a separate act from saving: a shop does
+    // one without the other, and a failed print must not look like a failed
+    // sale, because the sale is already posted by the time this can be pressed.
+    auto *printButton = new QPushButton(S("طباعة الإيصال", "Print receipt"));
+    printButton->setFont(small);
+    printButton->setCursor(Qt::PointingHandCursor);
+    printButton->setMinimumHeight(40);
+    printButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; color: #fff; border: 1px solid %1; "
+        "border-radius: 4px; padding: 0 12px; font-weight: bold; }"
+        "QPushButton:hover { background: #CBE95F; border-color: #CBE95F; color: %2; }")
+                                   .arg(kPrimary.name(), kOnPrimary.name()));
+    printButton->setShortcut(QKeySequence(Qt::Key_F8));
+    printButton->setVisible(false);
+    actionLayout->addWidget(printButton, 0);
     invLayout->addWidget(actionRow);
 
     auto *status = makeLabel(QString(), small, kMuted);
@@ -7898,7 +8087,7 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
     // with the totals showing what the lines actually add up to.
     auto render = [state, linesLayout, linesWidget, itemsValue, unitsValue, totalValue, postButton,
                    status, invoiceTitle, body, small, heading, dataDir, handshake, received,
-                   changeLabel, paymentRow, voidButton, returnButton, pdfButton, invoiceButton,
+                   changeLabel, paymentRow, voidButton, returnButton, pdfButton, invoiceButton, printButton,
                    methodRow,
                    cashButton, cardButton, mixedButton, cardLabel, receivedLabel, card, cardType,
                    emptyState, lineArea, renderBatchesFn, lineRow, snapLines]() {
@@ -8311,6 +8500,7 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
         returnButton->setVisible(false);
         pdfButton->setVisible(false);
         invoiceButton->setVisible(false);
+        printButton->setVisible(false);
         state->lastTotal = 0;
 
         if (!state->lastSale.isEmpty()) {
@@ -8347,6 +8537,7 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
             voidButton->setVisible(!voided && returnedSoFar == 0);
             pdfButton->setVisible(true);
             invoiceButton->setVisible(true);
+            printButton->setVisible(true);
             methodRow->setVisible(false);
             paymentRow->setVisible(false);
             changeLabel->setVisible(false);
@@ -9210,6 +9401,44 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
                          status->setText(S("حُفظت الفاتورة.", "The invoice was saved."));
                      });
 
+    // What was printed on this run, so the same slip pressed twice says so.
+    // A reprint is allowed - the paper may have jammed - but it is named, so a
+    // second receipt is never a surprise on the counter.
+    static QSet<int> printedSaleNumbers;
+
+    QObject::connect(printButton, &QPushButton::clicked, page,
+                     [state, status, printButton]() {
+                         if (state->lastSale.isEmpty())
+                             return;
+                         const dawak::printing::PrinterProfile profile = loadPrinterProfile();
+                         const QImage sheet =
+                             renderReceiptForPrinter(state->lastSale, printButton->font(), profile);
+                         const int number =
+                             state->lastSale.value(QStringLiteral("number")).toInt();
+                         const bool reprint = printedSaleNumbers.contains(number);
+                         const dawak::printing::PrintOutcome outcome =
+                             printImage(sheet, profile,
+                                        QStringLiteral("DAWAK receipt %1").arg(number));
+                         if (outcome.submitted) {
+                             printedSaleNumbers.insert(number);
+                             logBehindTheCounter("receipt submitted to printer",
+                                                 QStringLiteral("%1 via %2")
+                                                     .arg(number)
+                                                     .arg(profile.queueName));
+                             status->setText(
+                                 (reprint ? S("أُعيد إرسال الإيصال إلى الطابعة. ", "The receipt was sent again. ")
+                                          : S("أُرسل الإيصال إلى الطابعة. ", "The receipt was sent to the printer. "))
+                                 + S("الورقة نفسها هي الدليل على الطباعة.",
+                                     "The paper itself is the proof it printed."));
+                             return;
+                         }
+                         // The sale stands whatever happened here. Printing is
+                         // downstream of a posted sale and never touches it.
+                         status->setText(outcome.errorText.isEmpty()
+                                             ? S("لم يُطبع الإيصال.", "The receipt was not printed.")
+                                             : outcome.errorText);
+                     });
+
     layout->addWidget(invoice, 1);
     // Under the invoice, where Joa asked for it: the lots of the selected line,
     // on the page rather than in a box that has to be dismissed between items.
@@ -9886,6 +10115,157 @@ QWidget *buildSettings(const QFont &heading, const QFont &body, const QFont &sma
         askToRestore(path);
     });
     (*refreshBackups)();
+
+    // --- the printer ------------------------------------------------------
+    // Nothing here is detected and presented as fact. The queue is the one
+    // Windows lists, but the width of the head, the command set and the cut are
+    // what the printer's own manual says and what its paper proved, and they
+    // are typed in by whoever installs it.
+    dawak::printing::PrinterProfile saved = loadPrinterProfile();
+    auto *printerPanel = new QWidget;
+    styleBox(printerPanel, QStringLiteral("background: %1; border: 1px solid %2; border-radius: 6px;")
+                               .arg(kPanel.name(), kRule.name()));
+    auto *printerLayout = new QVBoxLayout;
+    printerLayout->setContentsMargins(14, 12, 14, 12);
+    printerLayout->setSpacing(8);
+    printerPanel->setLayout(printerLayout);
+    printerLayout->addWidget(makeLabel(
+        S("الطابعة الحرارية. الاسم هو اسم الطابعة في ويندوز. عرض الرأس بالأ dots مكتوب في "
+          "دليل الطابعة، ولا يُخمَّن: عرض خاطئ يقص عمود السعر.",
+          "The thermal printer. The name is the printer's name in Windows. The head width in "
+          "dots is in the printer's manual and is never guessed: a wrong width cuts the price "
+          "column off the paper."),
+        small, kMuted));
+
+    auto *backendBox = new QComboBox;
+    backendBox->addItem(S("طابعة ويندوز (الافتراضي)", "Windows printer (default)"),
+                        QStringLiteral("driver"));
+    backendBox->addItem(S("ESC/POS مباشر", "Raw ESC/POS"), QStringLiteral("escpos"));
+    backendBox->setCurrentIndex(saved.backend == dawak::printing::Backend::EscPosRaw ? 1 : 0);
+
+    auto *queueBox = new QComboBox;
+    queueBox->setEditable(true);
+    queueBox->addItems(dawak::printing::installedQueueNames());
+    queueBox->setCurrentText(saved.queueName);
+
+    auto *paperBox = new QComboBox;
+    paperBox->addItem(QStringLiteral("58 mm"), QStringLiteral("58"));
+    paperBox->addItem(QStringLiteral("80 mm"), QStringLiteral("80"));
+    paperBox->setCurrentIndex(saved.paper == dawak::printing::PaperWidth::Mm58 ? 0 : 1);
+
+    auto *dotsBox = new QSpinBox;
+    dotsBox->setRange(0, 4096);
+    dotsBox->setValue(saved.printableDots);
+    dotsBox->setSpecialValueText(S("غير معروف", "not known"));
+
+    auto *dpiBox = new QSpinBox;
+    dpiBox->setRange(72, 600);
+    dpiBox->setValue(saved.resolutionDpi);
+
+    auto *rasterBox = new QComboBox;
+    rasterBox->addItem(QStringLiteral("GS v 0"), QStringLiteral("gsv0"));
+    rasterBox->addItem(QStringLiteral("ESC *"), QStringLiteral("escstar"));
+    rasterBox->setCurrentIndex(saved.raster == dawak::printing::RasterCommand::EscStar ? 1 : 0);
+
+    auto *cutBox = new QComboBox;
+    cutBox->addItem(S("بلا قطع", "No cut"), QStringLiteral("none"));
+    cutBox->addItem(S("قطع كامل", "Full cut"), QStringLiteral("full"));
+    cutBox->addItem(S("قطع جزئي", "Partial cut"), QStringLiteral("partial"));
+    cutBox->setCurrentIndex(saved.cut == dawak::printing::CutMode::Full      ? 1
+                            : saved.cut == dawak::printing::CutMode::Partial ? 2
+                                                                            : 0);
+
+    auto *thresholdBox = new QSpinBox;
+    thresholdBox->setRange(1, 254);
+    thresholdBox->setValue(saved.threshold);
+
+    auto *printerGrid = new QGridLayout;
+    printerGrid->setHorizontalSpacing(10);
+    printerGrid->setVerticalSpacing(2);
+    auto addPrinterField = [printerGrid, small](int row, int column, const QString &caption,
+                                                QWidget *field) {
+        printerGrid->addWidget(makeLabel(caption, small, kMuted), row * 2, column);
+        printerGrid->addWidget(field, row * 2 + 1, column);
+    };
+    addPrinterField(0, 0, S("الطريقة", "Route"), backendBox);
+    addPrinterField(0, 1, S("الطابعة في ويندوز", "Printer in Windows"), queueBox);
+    addPrinterField(1, 0, S("عرض الورق", "Roll width"), paperBox);
+    addPrinterField(1, 1, S("عرض الرأس (نقطة)", "Head width (dots)"), dotsBox);
+    addPrinterField(2, 0, S("الدقة", "Resolution"), dpiBox);
+    addPrinterField(2, 1, S("أمر الصورة", "Image command"), rasterBox);
+    addPrinterField(3, 0, S("القطع", "Cut"), cutBox);
+    addPrinterField(3, 1, S("حد الأسود", "Black threshold"), thresholdBox);
+    printerLayout->addLayout(printerGrid);
+
+    auto *printerNote = makeLabel(QString(), small, kMuted);
+    printerNote->setWordWrap(true);
+    auto *printerRow = new QHBoxLayout;
+    printerRow->setContentsMargins(0, 0, 0, 0);
+    printerRow->setSpacing(8);
+    auto *savePrinter = new QPushButton(S("احفظ إعدادات الطابعة", "Save the printer settings"));
+    savePrinter->setFont(body);
+    savePrinter->setCursor(Qt::PointingHandCursor);
+    savePrinter->setMinimumHeight(32);
+    savePrinter->setStyleSheet(primaryCss);
+    auto *testPrint = new QPushButton(S("اطبع ورقة اختبار", "Print a test sheet"));
+    testPrint->setFont(body);
+    testPrint->setCursor(Qt::PointingHandCursor);
+    testPrint->setMinimumHeight(32);
+    testPrint->setStyleSheet(quietCss);
+    printerRow->addWidget(savePrinter, 0);
+    printerRow->addWidget(testPrint, 0);
+    printerRow->addStretch(1);
+    printerLayout->addLayout(printerRow);
+    printerLayout->addWidget(printerNote);
+    layout->addWidget(printerPanel);
+
+    auto profileFromFields = [=]() {
+        dawak::printing::PrinterProfile profile;
+        profile.backend = backendBox->currentData().toString() == QLatin1String("escpos")
+                              ? dawak::printing::Backend::EscPosRaw
+                              : dawak::printing::Backend::WindowsDriver;
+        profile.queueName = queueBox->currentText().trimmed();
+        profile.paper = paperBox->currentData().toString() == QLatin1String("58")
+                            ? dawak::printing::PaperWidth::Mm58
+                            : dawak::printing::PaperWidth::Mm80;
+        profile.printableDots = dotsBox->value();
+        profile.resolutionDpi = dpiBox->value();
+        profile.raster = rasterBox->currentData().toString() == QLatin1String("escstar")
+                             ? dawak::printing::RasterCommand::EscStar
+                             : dawak::printing::RasterCommand::GsV0;
+        const QString cut = cutBox->currentData().toString();
+        profile.cut = cut == QLatin1String("full")      ? dawak::printing::CutMode::Full
+                      : cut == QLatin1String("partial") ? dawak::printing::CutMode::Partial
+                                                        : dawak::printing::CutMode::None;
+        profile.threshold = thresholdBox->value();
+        return profile;
+    };
+
+    QObject::connect(savePrinter, &QPushButton::clicked, page, [=]() {
+        savePrinterProfile(profileFromFields());
+        setLeadText(printerNote, S("حُفظت إعدادات الطابعة على هذا الجهاز.",
+                                   "The printer settings are saved on this computer."));
+        printerNote->setStyleSheet(
+            QStringLiteral("color: %1; background: transparent;").arg(kMuted.name()));
+    });
+
+    QObject::connect(testPrint, &QPushButton::clicked, page, [=]() {
+        const dawak::printing::PrinterProfile profile = profileFromFields();
+        savePrinterProfile(profile);
+        const QImage sheet = renderTestReceipt(body, profile);
+        const dawak::printing::PrintOutcome outcome =
+            printImage(sheet, profile, QStringLiteral("DAWAK printing test"));
+        // Submitted, not printed: only the person holding the paper knows that.
+        setLeadText(printerNote,
+                    outcome.submitted
+                        ? S("أُرسلت ورقة الاختبار إلى الطابعة. الورقة نفسها هي الدليل.",
+                            "The test sheet was submitted to the printer. The paper itself is "
+                            "the proof.")
+                        : outcome.errorText);
+        printerNote->setStyleSheet(QStringLiteral("color: %1; background: transparent;")
+                                       .arg(outcome.submitted ? kMuted.name()
+                                                              : QColor(QStringLiteral("#B4232F")).name()));
+    });
 
     return page;
 }
@@ -15898,7 +16278,11 @@ int main(int argc, char *argv[])
     }
     app.setStyleSheet(sheet);
 
-    const QString dataDir = argumentValue(argc, argv, QStringLiteral("--data-dir"), QDir::currentPath());
+    // Not the current directory: a program installed under Program Files is
+    // started from anywhere, and the shop's database must not follow the
+    // shortcut it was opened from.
+    const QString dataDir =
+        argumentValue(argc, argv, QStringLiteral("--data-dir"), dawak::defaultDataFolder());
     g_logDir = QFileInfo(dataDir).absoluteFilePath();
     writeStartLine(QStringLiteral("dawak_gui"));
     // The page the program was asked to open, and the page it is showing now.

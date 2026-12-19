@@ -14,6 +14,7 @@
 // per-user authorisation beyond the token, no service account, no restart on
 // crash. The migration it applies is the smallest one that proves the path.
 
+#include "dawak/data_location.h"
 #include "dawak/domain/version_info.h"
 #include "dawak/shared/service_protocol.h"
 
@@ -8891,8 +8892,12 @@ int main(int argc, char *argv[])
         }
     }
 
+    // The same answer the window gives, asked of the same function, so a
+    // service started on its own opens the database the window would have
+    // opened instead of creating a second one in whatever folder it was
+    // started from.
     if (g_dataDir.isEmpty())
-        g_dataDir = QDir::currentPath();
+        g_dataDir = dawak::defaultDataFolder();
     if (!QDir().mkpath(g_dataDir)) {
         std::fprintf(stderr, "cannot create the data directory %s\n", qPrintable(g_dataDir));
         return 3;
