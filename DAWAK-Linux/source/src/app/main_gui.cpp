@@ -1030,6 +1030,41 @@ int designPaperMm(const QJsonObject &design)
     return paper == 58 ? 58 : 80;
 }
 
+// Where one field of a printed sheet sits, in the paper's own pixels.
+//
+// A sheet used to be a fixed column of lines: the shop chose which lines printed
+// and nothing else. The designer puts the lines on the paper where he drags
+// them, so every field the sheet draws asks this for its place first. A field
+// with no entry has never been dragged and sits where the flow puts it, which is
+// exactly the sheet this program printed before the designer existed.
+struct FieldPlace
+{
+    bool placed = false;
+    int x = 0;
+    int y = 0;
+    int w = 0; // 0: as wide as the paper allows
+};
+
+// Where each field of the last sheet drawn actually landed, in the paper's own
+// pixels. The designer draws the sheet and then puts a handle on each of these
+// boxes, so what he drags is where the ink is, not a list of numbers beside it.
+QHash<QString, QRect> g_fieldRects;
+
+FieldPlace fieldPlace(const QJsonObject &design, const char *id)
+{
+    FieldPlace place;
+    const QJsonObject fields = design.value(QStringLiteral("fields")).toObject();
+    const QJsonValue entry = fields.value(QString::fromLatin1(id));
+    if (!entry.isObject())
+        return place;
+    const QJsonObject rect = entry.toObject();
+    place.placed = true;
+    place.x = rect.value(QStringLiteral("x")).toInt();
+    place.y = rect.value(QStringLiteral("y")).toInt();
+    place.w = rect.value(QStringLiteral("w")).toInt();
+    return place;
+}
+
 bool readDocumentDesigns(const QString &dataDir, QString *error)
 {
     QJsonObject reply;
@@ -2144,6 +2179,26 @@ QString chooseFileToOpen(QWidget *parent, const QString &title, const QString &f
     return chosen.isEmpty() ? QString() : chosen.first();
 }
 
+// Where a document goes, chosen the same way the program opens one: its own
+// dialog rather than the system's, the date column beside every name, and the
+// name the program would have used already in the box so that pressing Save
+// without typing still writes a file. The folder he lands in is the one he
+// picked last, because Qt remembers it for the program.
+QString chooseFileToSave(QWidget *parent, const QString &title, const QString &suggestedPath,
+                         const QString &filter)
+{
+    QFileDialog dialog(parent, title, suggestedPath, filter);
+    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setFileMode(QFileDialog::AnyFile);
+    dialog.setDefaultSuffix(QStringLiteral("pdf"));
+    drawProgramDateColumn(&dialog);
+    if (dialog.exec() != QDialog::Accepted)
+        return QString();
+    const QStringList chosen = dialog.selectedFiles();
+    return chosen.isEmpty() ? QString() : chosen.first();
+}
+
 // One folder, chosen the same way.
 QString chooseFolder(QWidget *parent, const QString &title)
 {
@@ -2304,6 +2359,7 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
                 const QJsonObject &design)
 {
     painter.setRenderHint(QPainter::Antialiasing, true);
+    g_fieldRects.clear();
 
     QFont title = baseFont;
     title.setPixelSize(30);
@@ -2326,13 +2382,30 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
     const QColor rule(QStringLiteral("#E9ECEC"));
 
     int y = 0;
-    auto centred = [&](const QString &text, const QFont &font, const QColor &colour) {
+    // Where a field goes: the place the shop dragged it to, or the next free
+    // line when he has never touched it. The flow never moves back up, so a
+    // field left alone cannot land on top of one that was dragged.
+    auto placedY = [&](const char *id, int natural) {
+        const FieldPlace place = fieldPlace(design, id);
+        return place.placed ? place.y : natural;
+    };
+    auto placedX = [&](const char *id) { return fieldPlace(design, id).x; };
+    auto placedW = [&](const char *id, int natural) {
+        const FieldPlace place = fieldPlace(design, id);
+        return (place.placed && place.w > 0) ? qMin(place.w, natural) : natural;
+    };
+    auto centred = [&](const char *id, const QString &text, const QFont &font,
+                       const QColor &colour) {
         painter.setFont(font);
-        const QFontMetrics metrics(font);
         const int lineHeight = lineBox(font) + 6;
+        const int top = placedY(id, y);
+        const int left = placedX(id);
+        const int boxWidth = placedW(id, width - left);
         painter.setPen(colour);
-        painter.drawText(QRect(0, y, width, lineHeight), Qt::AlignHCenter | Qt::AlignVCenter, text);
-        y += lineHeight;
+        painter.drawText(QRect(left, top, boxWidth, lineHeight),
+                         Qt::AlignHCenter | Qt::AlignVCenter, text);
+        g_fieldRects.insert(QString::fromLatin1(id), QRect(left, top, boxWidth, lineHeight));
+        y = qMax(y, top + lineHeight);
     };
     auto ruleLine = [&]() {
         painter.setPen(QPen(rule, 2));
@@ -2343,34 +2416,56 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
     // One row of the two-column blocks: a label on the reading side, a value on
     // the other. Both sides are positioned by hand because alignment flags are
     // mirrored by the text's own direction, not by the layout's.
-    auto row = [&](const QString &label, const QString &value, const QFont &valueFont) {
+    // A row the shop has not placed keeps the id of the row above it: a block of
+    // rows (the payments, the licence lines) moves as one piece, because that is
+    // what it is on the paper.
+    QString carriedId;
+    auto row = [&](const char *id, const QString &label, const QString &value,
+                   const QFont &valueFont) {
         painter.setFont(body);
         const QFontMetrics labelMetrics(body);
         const int lineHeight = lineBox(body) + 8;
-        const int baseline = y + labelMetrics.ascent() + 4;
+        const int top = placedY(id, y);
+        const int left = placedX(id);
+        const int right = width - left;
+        const int baseline = top + labelMetrics.ascent() + 4;
         painter.setPen(muted);
         if (arabic)
-            painter.drawText(width - labelMetrics.horizontalAdvance(label), baseline, label);
+            painter.drawText(right - labelMetrics.horizontalAdvance(label), baseline, label);
         else
-            painter.drawText(0, baseline, label);
+            painter.drawText(left, baseline, label);
         painter.setFont(valueFont);
         const QFontMetrics valueMetrics(valueFont);
         painter.setPen(ink);
         const QString shown = ltrIsolate(value);
         if (arabic)
-            painter.drawText(0, y + valueMetrics.ascent() + 4, shown);
+            painter.drawText(left, top + valueMetrics.ascent() + 4, shown);
         else
-            painter.drawText(width - valueMetrics.horizontalAdvance(shown), y + valueMetrics.ascent() + 4,
-                             shown);
-        y += lineHeight;
+            painter.drawText(right - valueMetrics.horizontalAdvance(shown),
+                             top + valueMetrics.ascent() + 4, shown);
+        y = qMax(y, top + lineHeight);
+        const QString fieldId = QString::fromLatin1(id);
+        const QRect box(left, top, right - left, lineHeight);
+        if (g_fieldRects.contains(fieldId))
+            g_fieldRects.insert(fieldId, g_fieldRects.value(fieldId).united(box));
+        else
+            g_fieldRects.insert(fieldId, box);
+        carriedId = fieldId;
+    };
+    // The rows that follow a placed row stay with it, one under another, so a
+    // payment block dragged up carries its change line with it.
+    auto followingRow = [&](const QString &label, const QString &value, const QFont &valueFont) {
+        if (carriedId.isEmpty())
+            return row("row", label, value, valueFont);
+        return row(carriedId.toLatin1().constData(), label, value, valueFont);
     };
 
     // The shop's own name when the pharmacist has entered one, and the
     // program's wordmark when he has not: a slip with a blank line where the
     // shop's name goes would look like a broken slip.
-    centred(g_shop.name, title, ink);
+    centred("shop_name", g_shop.name, title, ink);
     if (designShows(design, "show_tagline"))
-        centred(S("صحتك أولًا", "Health is Our Care"), small, muted);
+        centred("tagline", S("صحتك أولًا", "Health is Our Care"), small, muted);
 
     // The branch the sale was posted to. The program holds a branch name and
     // nothing else about the shop: no street address, no phone number.
@@ -2379,28 +2474,28 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
                                    ? S("الفرع الرئيسي", "Main branch")
                                    : branch;
     if (designShows(design, "show_branch"))
-        centred(branchText, small, muted);
+        centred("branch", branchText, small, muted);
     // Where the shop is and what to call. Each line appears only when the
     // pharmacist has filled it in, so a shop that entered nothing gets exactly
     // the slip this program printed before these fields existed.
     if (!g_shop.address.isEmpty() && designShows(design, "show_address"))
-        centred(g_shop.address, small, muted);
+        centred("address", g_shop.address, small, muted);
     if (!g_shop.phone.isEmpty() && designShows(design, "show_phone"))
-        centred(ltrIsolate(g_shop.phone), numbersSmall, muted);
+        centred("phone", ltrIsolate(g_shop.phone), numbersSmall, muted);
     y += 4;
     ruleLine();
 
     const QString postedAt =
         QDateTime::fromString(sale.value(QStringLiteral("posted_at")).toString(), Qt::ISODate)
             .toString(QStringLiteral("yyyy-MM-dd HH:mm"));
-    row(S("فاتورة رقم", "Sale number"),
+    row("sale_number", S("فاتورة رقم", "Sale number"),
         QString::number(sale.value(QStringLiteral("number")).toInt()), numbers);
     // A slip for a delivery order has to say whose order it is. A walk-in sale
     // names nobody, and the row simply does not appear.
     const QString customerName = sale.value(QStringLiteral("customer_name")).toString();
     if (!customerName.isEmpty())
-        row(S("العميل", "Customer"), customerName, numbersSmall);
-    row(S("التاريخ", "Date"), postedAt, numbersSmall);
+        row("customer", S("العميل", "Customer"), customerName, numbersSmall);
+    row("date", S("التاريخ", "Date"), postedAt, numbersSmall);
     ruleLine();
 
     // The items, with a header row so a customer can tell the unit price from
@@ -2442,21 +2537,26 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
         }
     }
     const int columnGap = 24;
+    // The whole items block moves as one piece: the shop drags the list, not
+    // each line of it, so only the first cell asks where it belongs.
+    bool itemsPlaced = false;
     auto cells = [&](const QString &name, const QString &latin, const QString &detail,
                      const QString &total, const QFont &font, const QColor &colour) {
         painter.setFont(font);
         const QFontMetrics metrics(font);
         const int lineHeight = lineBox(font);
-        const QRect totalRect = arabic ? QRect(0, y, totalColumn, lineHeight)
-                                       : QRect(width - totalColumn, y, totalColumn, lineHeight);
+        const int top = itemsPlaced ? y : placedY("items", y);
+        itemsPlaced = true;
+        const QRect totalRect = arabic ? QRect(0, top, totalColumn, lineHeight)
+                                       : QRect(width - totalColumn, top, totalColumn, lineHeight);
         const QRect detailRect =
-            arabic ? QRect(totalColumn + columnGap, y, detailColumn, lineHeight)
-                   : QRect(width - totalColumn - columnGap - detailColumn, y, detailColumn,
+            arabic ? QRect(totalColumn + columnGap, top, detailColumn, lineHeight)
+                   : QRect(width - totalColumn - columnGap - detailColumn, top, detailColumn,
                            lineHeight);
         const QRect nameRect =
-            arabic ? QRect(detailRect.right() + columnGap, y,
+            arabic ? QRect(detailRect.right() + columnGap, top,
                            width - detailRect.right() - columnGap, lineHeight)
-                   : QRect(0, y, detailRect.left() - columnGap, lineHeight);
+                   : QRect(0, top, detailRect.left() - columnGap, lineHeight);
         const Qt::Alignment nameAlign =
             (arabic ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignAbsolute | Qt::AlignVCenter;
         const Qt::Alignment valueAlign = Qt::AlignRight | Qt::AlignAbsolute | Qt::AlignVCenter;
@@ -2469,7 +2569,7 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
         const int nameFlags = int(nameAlign | Qt::TextWordWrap);
         const QRect nameMeasure(nameRect.left(), 0, nameRect.width(), 10000);
         const int nameHeight = wrappedHeight(metrics, font, nameMeasure, nameFlags, name);
-        painter.drawText(QRect(nameRect.left(), y, nameRect.width(), nameHeight), nameFlags, name);
+        painter.drawText(QRect(nameRect.left(), top, nameRect.width(), nameHeight), nameFlags, name);
         painter.drawText(detailRect, int(valueAlign), detail);
         painter.drawText(totalRect, int(totalAlign), total);
         // The Latin name under the Arabic one: a receipt line that reads only
@@ -2482,11 +2582,17 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
             painter.setPen(muted);
             const int latinHeight =
                 wrappedHeight(subMetrics, numbersSmall, nameMeasure, nameFlags, latin);
-            painter.drawText(QRect(nameRect.left(), y + nameHeight + 2, nameRect.width(),
+            painter.drawText(QRect(nameRect.left(), top + nameHeight + 2, nameRect.width(),
                                    latinHeight), nameFlags, latin);
             blockHeight = nameHeight + 2 + latinHeight;
         }
-        y += blockHeight + 10;
+        y = qMax(y, top + blockHeight + 10);
+        const QRect box(0, top, width, blockHeight);
+        if (g_fieldRects.contains(QStringLiteral("items")))
+            g_fieldRects.insert(QStringLiteral("items"),
+                                g_fieldRects.value(QStringLiteral("items")).united(box));
+        else
+            g_fieldRects.insert(QStringLiteral("items"), box);
     };
     cells(S("الصنف", "Item"), QString(), S("الكمية × السعر", "Qty x price"),
           S("الإجمالي", "Total"), numbersSmall, muted);
@@ -2511,7 +2617,7 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
     }
     ruleLine();
 
-    row(S("الإجمالي", "Total"),
+    row("total", S("الإجمالي", "Total"),
         ltrIsolate(moneyText(sale.value(QStringLiteral("total_piasters")).toInt()))
             + currencyWord(),
         numbers);
@@ -2521,11 +2627,11 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
     // were a list has no rows, and printed as one cash payment.
     const QJsonArray paidRows = sale.value(QStringLiteral("payments")).toArray();
     if (paidRows.isEmpty()) {
-        row(S("نقدًا، المستلم", "Cash received"),
+        row("payments", S("نقدًا، المستلم", "Cash received"),
             ltrIsolate(moneyText(sale.value(QStringLiteral("amount_received_piasters")).toInt()))
                 + currencyWord(),
             numbers);
-        row(S("الباقي", "Change"),
+        followingRow(S("الباقي", "Change"),
             ltrIsolate(moneyText(sale.value(QStringLiteral("change_piasters")).toInt()))
                 + currencyWord(),
             numbers);
@@ -2536,7 +2642,7 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
                 // The card's name rides with the label, not with the amount.
                 // Appended to the amount it landed between the money and its
                 // currency, and the Arabic line read "ج.م (فيزا) 55.00".
-                row(S("بالبطاقة", "On card") + cardTypeSuffix(paid),
+                row("payments", S("بالبطاقة", "On card") + cardTypeSuffix(paid),
                     ltrIsolate(moneyText(paid.value(QStringLiteral("amount_piasters")).toInt()))
                         + currencyWord(),
                     numbers);
@@ -2547,13 +2653,13 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
                 // The same shape as the till's status line: what the cash
                 // covered, and what it was handed from, so a customer holding
                 // the slip does not have to subtract to see why change came.
-                row(S("نقدًا", "Cash"),
+                followingRow(S("نقدًا", "Cash"),
                     back > 0 ? ltrIsolate(moneyText(applied)) + S(" من ", " of ")
                                    + ltrIsolate(moneyText(handed)) + currencyWord()
                              : ltrIsolate(moneyText(applied)) + currencyWord(),
                     numbers);
                 if (back > 0) {
-                    row(S("الباقي للعميل", "Change"),
+                    followingRow(S("الباقي للعميل", "Change"),
                         ltrIsolate(moneyText(back)) + currencyWord(),
                         numbers);
                 }
@@ -2569,11 +2675,11 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
         const QJsonObject one = returnValue.toObject();
         y += 6;
         ruleLine();
-        centred(S("إرجاع", "RETURN"), body, QColor(QStringLiteral("#7a4b12")));
+        centred("returns", S("إرجاع", "RETURN"), body, QColor(QStringLiteral("#7a4b12")));
         const QDateTime when = QDateTime::fromString(
             one.value(QStringLiteral("posted_at")).toString(), Qt::ISODate);
         if (when.isValid())
-            row(S("وقت الإرجاع", "Returned at"),
+            followingRow(S("وقت الإرجاع", "Returned at"),
                 ltrIsolate(when.toString(QStringLiteral("yyyy-MM-dd HH:mm"))), numbersSmall);
         for (const QJsonValue &lineValue : one.value(QStringLiteral("lines")).toArray()) {
             const QJsonObject line = lineValue.toObject();
@@ -2584,14 +2690,14 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
                 medicineNames(line.value(QStringLiteral("name")).toString(),
                               line.value(QStringLiteral("name_en")).toString(),
                               line.value(QStringLiteral("name_ar_shared")).toBool(), !arabic);
-            row(isolateRuns(names.lead),
+            followingRow(isolateRuns(names.lead),
                 ltrIsolate(QString::number(line.value(QStringLiteral("quantity")).toInt()))
                     + S(" × ", " x ")
                     + ltrIsolate(moneyText(line.value(QStringLiteral("unit_price_piasters")).toInt()))
                     + currencyWord(),
                 numbersSmall);
         }
-        row(S("قيمة المرتجع", "Returned"),
+        followingRow(S("قيمة المرتجع", "Returned"),
             ltrIsolate(moneyText(one.value(QStringLiteral("amount_piasters")).toInt()))
                 + currencyWord(),
             numbers);
@@ -2601,22 +2707,22 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
         const int refundCard = one.value(QStringLiteral("refund_card_piasters")).toInt();
         const int refundCash = one.value(QStringLiteral("refund_cash_piasters")).toInt();
         if (refundCard > 0)
-            row(S("أُعيد على البطاقة", "Back on card") + cardTypeSuffix(one),
+            followingRow(S("أُعيد على البطاقة", "Back on card") + cardTypeSuffix(one),
                 ltrIsolate(moneyText(refundCard)) + currencyWord(),
                 numbers);
         if (refundCash > 0)
-            row(S("أُعيد نقدًا", "Back in cash"),
+            followingRow(S("أُعيد نقدًا", "Back in cash"),
                 ltrIsolate(moneyText(refundCash)) + currencyWord(), numbers);
         const QString returnNote = one.value(QStringLiteral("reason")).toString();
         QString returnWhy = reasonTextFor(one.value(QStringLiteral("reason_code")).toString());
         if (!returnNote.isEmpty())
             returnWhy += QStringLiteral(": ") + returnNote;
         if (!returnWhy.isEmpty())
-            row(S("سبب الإرجاع", "Return reason"), returnWhy, body);
+            followingRow(S("سبب الإرجاع", "Return reason"), returnWhy, body);
     }
     if (sale.value(QStringLiteral("voided")).toBool()) {
         y += 8;
-        centred(S("فاتورة ملغاة", "SALE VOIDED"), title, QColor(QStringLiteral("#B4232F")));
+        centred("voided", S("فاتورة ملغاة", "SALE VOIDED"), title, QColor(QStringLiteral("#B4232F")));
         // The slip is the copy the customer and the inspector keep, and the
         // till window is not on it: it has to say when the sale was voided and
         // why, not only that it was.
@@ -2626,21 +2732,21 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
         if (!reasonNote.isEmpty())
             why += QStringLiteral(": ") + reasonNote;
         if (!why.isEmpty())
-            row(S("سبب الإلغاء", "Void reason"), why, body);
+            followingRow(S("سبب الإلغاء", "Void reason"), why, body);
         const QDateTime voidedWhen =
             QDateTime::fromString(sale.value(QStringLiteral("voided_at")).toString(), Qt::ISODate);
         if (voidedWhen.isValid())
-            row(S("أُلغيت في", "Voided at"),
+            followingRow(S("أُلغيت في", "Voided at"),
                 ltrIsolate(voidedWhen.toString(QStringLiteral("yyyy-MM-dd HH:mm"))), numbers);
         // A void gives the whole sale back, and a card sale is given back over
         // the terminal.
         const int voidCard = sale.value(QStringLiteral("void_refund_card_piasters")).toInt();
         const int voidCash = sale.value(QStringLiteral("void_refund_cash_piasters")).toInt();
         if (voidCard > 0)
-            row(S("أُعيد على البطاقة", "Back on card"),
+            followingRow(S("أُعيد على البطاقة", "Back on card"),
                 ltrIsolate(moneyText(voidCard)) + currencyWord(), numbers);
         if (voidCash > 0)
-            row(S("أُعيد نقدًا", "Back in cash"),
+            followingRow(S("أُعيد نقدًا", "Back in cash"),
                 ltrIsolate(moneyText(voidCash)) + currencyWord(), numbers);
     }
 
@@ -2654,15 +2760,15 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
         y += 8;
         ruleLine();
         if (showLicence)
-            row(S("رقم الترخيص", "Licence no."), g_shop.licence, numbersSmall);
+            row("licence", S("رقم الترخيص", "Licence no."), g_shop.licence, numbersSmall);
         if (showTax)
-            row(S("الرقم الضريبي", "Tax no."), g_shop.tax, numbersSmall);
+            followingRow(S("الرقم الضريبي", "Tax no."), g_shop.tax, numbersSmall);
         if (showPharmacist) {
             const QString who = g_shop.syndicate.isEmpty()
                                     ? g_shop.pharmacist
                                     : g_shop.pharmacist + S(" - نقابة ", " - syndicate ")
                                           + g_shop.syndicate;
-            row(S("الصيدلي", "Pharmacist"), who, numbersSmall);
+            followingRow(S("الصيدلي", "Pharmacist"), who, numbersSmall);
         }
     }
 
@@ -2673,12 +2779,14 @@ int drawReceipt(QPainter &painter, int width, const QJsonObject &sale, const QFo
     if (!shopFooter.isEmpty()) {
         y += 8;
         ruleLine();
-        centred(isolateRuns(shopFooter), small, ink);
+        centred("footer", isolateRuns(shopFooter), small, ink);
     }
 
     y += 12;
     ruleLine();
-    centred(ltrIsolate(QStringLiteral("DAWAK ") + QString::fromStdString(dawak::domain::version_string())),
+    centred("version",
+            ltrIsolate(QStringLiteral("DAWAK ")
+                       + QString::fromStdString(dawak::domain::version_string())),
             numbersSmall, muted);
     return y;
 }
@@ -9030,10 +9138,21 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
                                                "disk space and try again."));
                              return;
                          }
-                         const QString path = QDir(directory).filePath(
+                         // He decides where the slip goes: the name the
+                         // program would use is filled in, the folder is his
+                         // own to change, and the dialog that asks is this
+                         // program's own, drawn like every other one here.
+                         const QString suggested = QDir(directory).filePath(
                              QStringLiteral("receipt-%1.pdf")
                                  .arg(state->lastSale.value(QStringLiteral("number")).toInt(), 6, 10,
                                       QLatin1Char('0')));
+                         const QString path =
+                             chooseFileToSave(pdfButton,
+                                              S("أين يُحفظ الإيصال؟",
+                                                "Where should the receipt be saved?"),
+                                              suggested, S("ملف PDF (*.pdf)", "PDF file (*.pdf)"));
+                         if (path.isEmpty())
+                             return;
                          QString error;
                          if (!writeReceiptPdf(path, state->lastSale, pdfButton->font(), &error)) {
                              logBehindTheCounter("receipt pdf failed",
@@ -10153,11 +10272,99 @@ public:
         rescale();
     }
 
+    // The designer: the sheet is not only looked at, it is dragged on. The box
+    // of each field comes from the sheet that was drawn, so a field is grabbed
+    // where its ink is. Dragging writes the new place into the design and the
+    // sheet is drawn again where it was dropped; the edge handle changes how
+    // wide the field is.
+    void setInteractive(bool on)
+    {
+        m_interactive = on;
+        setCursor(on ? Qt::OpenHandCursor : Qt::ArrowCursor);
+        setMouseTracking(on);
+    }
+
+    // The field under a point of the paper, or an empty name.
+    QString fieldAt(const QPointF &paper) const;
+
+    std::function<void(const QString &, int, int)> onFieldMoved;
+    std::function<void(const QString &, int)> onFieldResized;
+    std::function<void()> onFieldDropped;
+
 protected:
     void resizeEvent(QResizeEvent *event) override
     {
         QLabel::resizeEvent(event);
         rescale();
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (!m_interactive) {
+            QLabel::mousePressEvent(event);
+            return;
+        }
+        const QPointF paper = toPaper(event->pos());
+        m_dragField = fieldAt(paper);
+        if (m_dragField.isEmpty()) {
+            QLabel::mousePressEvent(event);
+            return;
+        }
+        const QRect box = g_fieldRects.value(m_dragField);
+        m_dragging = true;
+        m_resizing = paper.x() > box.right() - 18 / qMax(0.01, m_scale);
+        m_dragOrigin = paper;
+        m_dragBox = box;
+        setCursor(m_resizing ? Qt::SizeHorCursor : Qt::ClosedHandCursor);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (!m_dragging) {
+            if (m_interactive) {
+                const QPointF paper = toPaper(event->pos());
+                const QString id = fieldAt(paper);
+                const QRect box = g_fieldRects.value(id);
+                const bool overEdge =
+                    !id.isEmpty() && paper.x() > box.right() - 18 / qMax(0.01, m_scale);
+                setCursor(id.isEmpty() ? Qt::ArrowCursor
+                                       : (overEdge ? Qt::SizeHorCursor : Qt::OpenHandCursor));
+            }
+            QLabel::mouseMoveEvent(event);
+            return;
+        }
+        const QPointF paper = toPaper(event->pos());
+        const int dx = int(paper.x() - m_dragOrigin.x());
+        const int dy = int(paper.y() - m_dragOrigin.y());
+        if (m_resizing) {
+            if (onFieldResized)
+                onFieldResized(m_dragField, qMax(60, m_dragBox.width() + dx));
+        } else if (onFieldMoved) {
+            onFieldMoved(m_dragField, qMax(0, m_dragBox.x() + dx),
+                         qMax(0, m_dragBox.y() + dy));
+        }
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (m_dragging) {
+            m_dragging = false;
+            m_resizing = false;
+            setCursor(Qt::OpenHandCursor);
+            if (onFieldDropped)
+                onFieldDropped();
+            return;
+        }
+        QLabel::mouseReleaseEvent(event);
+    }
+
+private:
+    // A point on the widget as a point on the paper, in the paper's own pixels.
+    QPointF toPaper(const QPoint &widgetPoint) const
+    {
+        const qreal scale = m_scale > 0 ? m_scale : 1.0;
+        return QPointF((widgetPoint.x() - m_offsetX) / scale,
+                       (widgetPoint.y() - m_offsetY) / scale);
     }
 
 private:
@@ -10173,6 +10380,11 @@ private:
         const qreal scale = qMin(byWidth, byHeight);
         const int shownW = qMax(1, int(m_image.width() * scale));
         const int shownH = qMax(1, int(m_image.height() * scale));
+        // Kept for the designer: the widget point of the paper's own origin, and
+        // the factor between the two.
+        m_scale = scale;
+        m_offsetX = (width() - shownW - 2) / 2.0 + 1;
+        m_offsetY = 1;
         // A hairline around the sheet. The pane is white and the paper is white:
         // without an edge the sheet read as a blank panel, and the margin it had
         // could not be seen at all.
@@ -10187,7 +10399,33 @@ private:
 
     QImage m_image;
     int m_referenceWidth = 0;
+    bool m_interactive = false;
+    bool m_dragging = false;
+    bool m_resizing = false;
+    qreal m_scale = 1.0;
+    qreal m_offsetX = 0;
+    qreal m_offsetY = 0;
+    QPointF m_dragOrigin;
+    QRect m_dragBox;
+    QString m_dragField;
 };
+
+QString PaperLabel::fieldAt(const QPointF &paper) const
+{
+    QString found;
+    int smallest = 0;
+    for (auto it = g_fieldRects.constBegin(); it != g_fieldRects.constEnd(); ++it) {
+        const QRect box = it.value().adjusted(-4, -4, 4, 4);
+        if (!box.contains(paper.toPoint()))
+            continue;
+        const int area = box.width() * box.height();
+        if (found.isEmpty() || area < smallest) {
+            found = it.key();
+            smallest = area;
+        }
+    }
+    return found;
+}
 
 // The receipt designer: the choices on one side, the paper on the other. The
 // preview is painted by the same function that writes the PDF - not a picture
@@ -10355,6 +10593,9 @@ QWidget *buildDocumentDesigner(const QFont &heading, const QFont &body, const QF
     // under the pane says it in words.
     auto *paperWidthNote = makeLabel(QString(), small, kMuted);
     auto *preview = new PaperLabel;
+    // The paper is the designer: a field is grabbed where it is printed and
+    // dropped where he wants it.
+    preview->setInteractive(true);
     paperPanelLayout->addWidget(paperWidthNote);
     paperPanelLayout->addWidget(preview, 1);
 
@@ -10391,6 +10632,36 @@ QWidget *buildDocumentDesigner(const QFont &heading, const QFont &body, const QF
     };
     auto refresh = [redraw]() { (*redraw)(); };
 
+    // Dragging writes the place into the design being edited, so the next draw
+    // - and the save - already hold it. A field that has never been placed keeps
+    // no entry until it is touched, which is why an untouched sheet saves
+    // exactly what it saved before the designer existed.
+    auto placeField = [working](const QString &id, int x, int y, int widthPx) {
+        QJsonObject fields = working->value(QStringLiteral("fields")).toObject();
+        QJsonObject rect = fields.value(id).toObject();
+        const QRect box = g_fieldRects.value(id);
+        if (!rect.contains(QStringLiteral("x")))
+            rect.insert(QStringLiteral("x"), box.x());
+        if (!rect.contains(QStringLiteral("y")))
+            rect.insert(QStringLiteral("y"), box.y());
+        if (x >= 0)
+            rect.insert(QStringLiteral("x"), x);
+        if (y >= 0)
+            rect.insert(QStringLiteral("y"), y);
+        if (widthPx > 0)
+            rect.insert(QStringLiteral("w"), widthPx);
+        fields.insert(id, rect);
+        working->insert(QStringLiteral("fields"), fields);
+    };
+    preview->onFieldMoved = [placeField, refresh](const QString &id, int x, int y) {
+        placeField(id, x, y, 0);
+        refresh();
+    };
+    preview->onFieldResized = [placeField, refresh](const QString &id, int widthPx) {
+        placeField(id, -1, -1, widthPx);
+        refresh();
+    };
+
     QObject::connect(paper58, &QRadioButton::toggled, paper58, [working, refresh](bool on) {
         if (on) {
             working->insert(QStringLiteral("paper_mm"), 58);
@@ -10422,8 +10693,7 @@ QWidget *buildDocumentDesigner(const QFont &heading, const QFont &body, const QF
                          refresh();
                      });
 
-    QObject::connect(saveButton, &QPushButton::clicked, saveButton,
-                     [=]() {
+    auto saveDesign = [=]() {
         const QJsonObject design = *working;
         QJsonObject request;
         request.insert(QStringLiteral("kind"), QStringLiteral("receipt"));
@@ -10443,7 +10713,11 @@ QWidget *buildDocumentDesigner(const QFont &heading, const QFont &body, const QF
         g_receiptDesign = reply.value(QStringLiteral("body")).toObject();
         note->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(kMuted.name()));
         note->setText(S("حُفظ تصميم الإيصال.", "The slip design is saved."));
-    });
+    };
+    QObject::connect(saveButton, &QPushButton::clicked, saveButton, saveDesign);
+    // Dropping a field is a decision, not a gesture: it saves, so the slip the
+    // printer produces next is the one he just arranged.
+    preview->onFieldDropped = saveDesign;
 
     refresh();
     QTimer::singleShot(0, page, refresh);
@@ -15152,8 +15426,15 @@ QWidget *buildHelp(const QFont &heading, const QFont &body, const QFont &small,
             line->addWidget(button, 0);
         first.second->addLayout(line);
     };
+    // The version and the source it was built from, side by side: a file
+    // published later carries another version in its own name, so the number
+    // here is how he can tell which one he is running.
     row(S("الإصدار", "Version"),
-        makeLabel(QString::fromStdString(dawak::domain::version_string()), body, kInk), nullptr);
+        makeLabel(ltrIsolate(QString::fromStdString(dawak::domain::version_string()))
+                      + QStringLiteral(" · ")
+                      + ltrIsolate(QString::fromStdString(dawak::domain::source_revision())),
+                  body, kInk),
+        nullptr);
     row(S("مجلد البيانات", "Data folder"), pathLabel(dataFolder), nullptr);
     row(S("ملف السجل", "The program's log"), pathLabel(logFile), nullptr);
     row(S("خدمة البيانات", "Data service"),

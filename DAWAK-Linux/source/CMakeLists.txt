@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(dawak VERSION 0.1.0 LANGUAGES CXX)
+project(dawak VERSION 0.1.1 LANGUAGES CXX)
 
 # --- shared build settings, in one place -------------------------------------
 # Every target gets these through dawák_common_settings(); nothing sets its own.
@@ -54,6 +54,21 @@ endif()
 file(READ "${DAWAK_LOCK_FILE}" DAWAK_LOCK_JSON)
 string(JSON DAWAK_QT_TAG GET "${DAWAK_LOCK_JSON}" qt tag)
 # v5.15.3-lts-lgpl -> 5.15.3, so find_package asks for the locked version exactly.
+# The commit this build came out of, so the program can say which source it was
+# built from and a file published later cannot be mistaken for this one. Asked
+# of git at configure time; a build from a folder without git says "unknown"
+# rather than claiming a revision it does not have.
+set(DAWAK_SOURCE_REVISION "unknown")
+execute_process(COMMAND git rev-parse --short HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE DAWAK_SOURCE_REVISION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+if(NOT DAWAK_SOURCE_REVISION)
+    set(DAWAK_SOURCE_REVISION "unknown")
+endif()
+message(STATUS "source revision: ${DAWAK_SOURCE_REVISION}")
+
 string(REGEX REPLACE "^v" "" DAWAK_QT_VERSION "${DAWAK_QT_TAG}")
 string(REGEX REPLACE "-.*$" "" DAWAK_QT_VERSION "${DAWAK_QT_VERSION}")
 message(STATUS "build-inputs.lock: Qt ${DAWAK_QT_TAG} (${DAWAK_QT_VERSION}), inputs verified in ${DAWAK_INPUTS_MODE} mode")
@@ -82,6 +97,7 @@ function(dawak_common_settings target)
         CXX_EXTENSIONS OFF)
     target_compile_definitions(${target} PRIVATE
         DAWAK_VERSION="${PROJECT_VERSION}"
+        DAWAK_SOURCE_REVISION="${DAWAK_SOURCE_REVISION}"
         DAWAK_QT_TAG="${DAWAK_QT_TAG}")
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /utf-8 /permissive- /Zc:__cplusplus)

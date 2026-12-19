@@ -5111,6 +5111,10 @@ bool staffAllows(QSqlDatabase &db, const QString &command, const QJsonObject &re
 QJsonObject defaultTemplate(const QString &kind)
 {
     QJsonObject body;
+    // Where the shop has dragged each field of the sheet, in the paper's own
+    // pixels. Empty until he moves something: a sheet nobody has arranged is
+    // printed in the order the program has always printed it.
+    body.insert(QStringLiteral("fields"), QJsonObject());
     if (kind == QLatin1String("receipt")) {
         body.insert(QStringLiteral("paper_mm"), 80);
         for (const char *flag : {"show_tagline", "show_branch", "show_address", "show_phone",
@@ -5204,6 +5208,52 @@ QJsonObject saveDocumentTemplate(QSqlDatabase &db, const QJsonObject &request, Q
         }
         merged.insert(key, value);
     }
+    // A dragged field is a place on the paper, so it is checked like one: whole
+    // pixels, never above the top or left of the sheet, never wider than the
+    // paper the sheet is printed on. Anything else is refused with the field
+    // named, rather than stored and drawn off the edge where nobody can find it.
+    {
+        const QJsonValue fieldsValue = merged.value(QStringLiteral("fields"));
+        if (!fieldsValue.isUndefined()) {
+            if (!fieldsValue.isObject()) {
+                *error = QStringLiteral("fields-not-an-object");
+                return {};
+            }
+            const QJsonObject fields = fieldsValue.toObject();
+            const int paperPx = int((merged.value(QStringLiteral("paper_mm")).toInt(80) / 25.4) * 300);
+            QJsonObject checked;
+            for (auto it = fields.begin(); it != fields.end(); ++it) {
+                if (it.key().isEmpty() || it.key().size() > 40) {
+                    *error = QStringLiteral("field-name:%1").arg(it.key());
+                    return {};
+                }
+                if (!it.value().isObject()) {
+                    *error = QStringLiteral("field-place:%1").arg(it.key());
+                    return {};
+                }
+                const QJsonObject place = it.value().toObject();
+                const double x = place.value(QStringLiteral("x")).toDouble(-1);
+                const double y = place.value(QStringLiteral("y")).toDouble(-1);
+                const double w = place.value(QStringLiteral("w")).toDouble(0);
+                if (x < 0 || y < 0 || x > paperPx || y > paperPx * 40) {
+                    *error = QStringLiteral("field-off-the-paper:%1").arg(it.key());
+                    return {};
+                }
+                if (w < 0 || w > paperPx) {
+                    *error = QStringLiteral("field-too-wide:%1").arg(it.key());
+                    return {};
+                }
+                QJsonObject kept;
+                kept.insert(QStringLiteral("x"), int(x));
+                kept.insert(QStringLiteral("y"), int(y));
+                if (w > 0)
+                    kept.insert(QStringLiteral("w"), int(w));
+                checked.insert(it.key(), kept);
+            }
+            merged.insert(QStringLiteral("fields"), checked);
+        }
+    }
+
     const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
     QSqlQuery write(db);
     write.prepare(QStringLiteral("INSERT INTO document_templates (kind, body, updated_at)"
