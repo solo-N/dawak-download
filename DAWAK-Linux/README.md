@@ -8,9 +8,9 @@ Install the .deb. It is the one that works on a machine where the AppImage will
 not start, and it carries its own Qt so nothing else has to be installed.
 
 - DAWAK-Linux-0.1.3-x86_64.deb
-- 20598524 bytes
-- version 0.1.3, built from source 1e5033a
-- sha256 53b2f5921041c4be07a4b1befbc81e59445d016e604cb38734993ef33cca73d2
+- 20598550 bytes
+- version 0.1.3, built from source d223483
+- sha256 749604c28afc67a7f9253fb6ce82e27e45bf626661bc3736f784d506890a5f65
 - needs a 64-bit x86 Linux with glibc 2.34 or newer (Ubuntu 22.04 or newer,
   Debian 12 or newer, Fedora 35 or newer) and a desktop session
 
@@ -22,7 +22,7 @@ The AppImage is the same program in one file:
 
 - DAWAK-Linux-0.1.3-x86_64.AppImage
 - 26802680 bytes
-- sha256 981b462a52f635c81daa6436d7e25e9d7af31f79c1d83cd8426f4c751eb62d92
+- sha256 d6433db5d5913da96cf19a423ffe1016d2dafb8633d54ea09f1b9304b61cee68
 - on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.3-x86_64.AppImage --appimage-extract-and-run
 
 Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.3-x86_64.AppImage
