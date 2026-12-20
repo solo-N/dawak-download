@@ -24,6 +24,14 @@ struct MonoBitmap {
     bool isNull() const { return widthDots <= 0 || heightDots <= 0 || packed.isEmpty(); }
     int bytesPerRow() const { return (widthDots + 7) / 8; }
     bool dotAt(int x, int y) const;
+    // Whether the packed rows are the size the width and height claim, and
+    // whether the padding bits past the last dot column are zero. A row that is
+    // short, or padding that carries dots, is a picture read past its end and a
+    // strip of noise down the paper.
+    bool isValid() const;
+    // How many dots are burnt. A receipt with none of them is a blank slip:
+    // the printer would happily feed and cut a metre of nothing.
+    int inkDots() const;
 };
 
 // Grey below the threshold is a dot. The threshold is a setting, not a

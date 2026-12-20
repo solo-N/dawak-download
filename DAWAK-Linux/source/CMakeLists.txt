@@ -3,7 +3,7 @@
 # on a command it never had.
 cmake_minimum_required(VERSION 3.19)
 
-project(dawak VERSION 0.1.2 LANGUAGES CXX)
+project(dawak VERSION 0.1.3 LANGUAGES CXX)
 
 # --- shared build settings, in one place -------------------------------------
 # Every target gets these through dawák_common_settings(); nothing sets its own.
@@ -143,7 +143,8 @@ add_executable(dawak_gui WIN32
     src/printing/receipt_bitmap.cpp
     src/printing/escpos_encoder.cpp
     src/printing/qt_receipt_printer.cpp
-    src/printing/windows_raw_spooler.cpp)
+    src/printing/windows_raw_spooler.cpp
+    src/printing/spool_job.cpp)
 # Network, for the local socket to the service. Never Qt5::Sql: the window has
 # no database handle, and a test asserts the built binary cannot reach SQL.
 target_link_libraries(dawak_gui PRIVATE dawak_domain Qt5::Widgets Qt5::Network Qt5::PrintSupport)
@@ -209,6 +210,18 @@ if(BUILD_TESTING)
     dawak_common_settings(printing_bitmap_test)
     add_test(NAME printing.bitmap COMMAND printing_bitmap_test)
 
+    # The spooler sequence and the bitmap checks, on a machine with no Windows
+    # and no printer: a stand-in spooler that refuses the page, refuses the
+    # document, stops half way, and never answers at all.
+    add_executable(printing_spool_test tests/printing/spool_job_test.cpp
+                                       src/printing/spool_job.cpp
+                                       src/printing/escpos_encoder.cpp
+                                       src/printing/receipt_bitmap.cpp)
+    target_include_directories(printing_spool_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(printing_spool_test PRIVATE Qt5::Gui)
+    dawak_common_settings(printing_spool_test)
+    add_test(NAME printing.spool COMMAND printing_spool_test)
+
     add_executable(printing_escpos_test tests/printing/escpos_encoder_test.cpp
                                        src/printing/escpos_encoder.cpp
                                        src/printing/receipt_bitmap.cpp)
@@ -242,6 +255,51 @@ if(BUILD_TESTING)
                      -DLOGNAME=dawak_data
                      -DWORKDIR=${CMAKE_CURRENT_BINARY_DIR}/start-data
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/targets_start.cmake)
+
+    # The window's own side of the wire, against a service that answers badly
+    # on purpose: in two pieces, late, with a refusal, cut off, or not at all.
+    add_executable(fake_service tests/integration/fake_service.cpp)
+    target_include_directories(fake_service PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(fake_service PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(fake_service)
+
+    add_executable(service_client_test tests/integration/service_client_test.cpp)
+    target_include_directories(service_client_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(service_client_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(service_client_test)
+    add_test(NAME service.client
+             COMMAND service_client_test
+                     --fake $<TARGET_FILE:fake_service>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-client)
+    set_tests_properties(service.client PROPERTIES TIMEOUT 180)
+
+    # The same attempt arriving twice: one sale, one return, one receipt number.
+    add_executable(idempotency_test tests/integration/idempotency_test.cpp)
+    target_include_directories(idempotency_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(idempotency_test PRIVATE Qt5::Core Qt5::Network Qt5::Sql)
+    dawak_common_settings(idempotency_test)
+    add_test(NAME service.idempotency
+             COMMAND idempotency_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-idempotency)
+    set_tests_properties(service.idempotency PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    # The rest of the review's list: prices that are not nothing, totals that
+    # fit, counts applied once, a backup that was counted, the schema and its
+    # record landing together, and a printed receipt that stays printed.
+    add_executable(integrity_test tests/integration/integrity_test.cpp)
+    target_include_directories(integrity_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(integrity_test PRIVATE Qt5::Core Qt5::Network Qt5::Sql)
+    dawak_common_settings(integrity_test)
+    add_test(NAME service.integrity
+             COMMAND integrity_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-integrity)
+    set_tests_properties(service.integrity PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
 
     add_executable(service_boundary_test tests/integration/service_boundary_test.cpp)
     target_include_directories(service_boundary_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -325,6 +383,22 @@ if(BUILD_TESTING)
                      --service $<TARGET_FILE:dawak_data>
                      --work ${CMAKE_CURRENT_BINARY_DIR}/service-finance)
     set_tests_properties(service.finance PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
+        TIMEOUT 180)
+
+    # The drawer: cash apart from card, and a figure that could not be read
+    # reported as an error instead of a plausible zero.
+    add_executable(finance_money_test tests/integration/finance_money_test.cpp)
+    target_include_directories(finance_money_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    # Sql here only to break the database behind the service's back, which is
+    # how the test reaches the failure path without a fake service.
+    target_link_libraries(finance_money_test PRIVATE Qt5::Core Qt5::Network Qt5::Sql)
+    dawak_common_settings(finance_money_test)
+    add_test(NAME service.finance_money
+             COMMAND finance_money_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-finance-money)
+    set_tests_properties(service.finance_money PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
         TIMEOUT 180)
 

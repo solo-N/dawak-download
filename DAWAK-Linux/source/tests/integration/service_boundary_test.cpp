@@ -200,7 +200,7 @@ int main(int argc, char *argv[])
           "a client with the right token is answered", error);
     // The schema the service applied, not a number the test invented: it moves
     // with the newest migration, and version 9 is the shop's own details.
-    check(accepted.value(QStringLiteral("schema_version")).toInt() == 26,
+    check(accepted.value(QStringLiteral("schema_version")).toInt() == 29,
           "the answer carries the schema version the service applied",
           QString::number(accepted.value(QStringLiteral("schema_version")).toInt()));
 

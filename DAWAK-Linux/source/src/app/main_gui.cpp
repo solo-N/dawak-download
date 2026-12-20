@@ -18,6 +18,7 @@
 #include "dawak/domain/version_info.h"
 #include "dawak/shared/cards.h"
 #include "dawak/shared/counts.h"
+#include "dawak/shared/service_client.h"
 #include "dawak/shared/service_protocol.h"
 #include "ui_metrics.h"
 
@@ -33,7 +34,9 @@
 #include <QPalette>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QCryptographicHash>
 #include <QFile>
+#include <QUuid>
 #include <QDesktopServices>
 #include <QFileInfo>
 #include <QFont>
@@ -721,42 +724,27 @@ struct Handshake
     int schemaVersion = 0;
 };
 
+// Whether the service is there, and what schema it keeps. The window asks once
+// at the start and says so in the corner, so a program whose data service did
+// not start looks different from one that did.
 Handshake handshakeWithService(const QString &dataDir)
 {
     Handshake result;
-    QString token;
+    // Short: this runs while the window is coming up, and the answer is a
+    // yes-or-no about a process on this machine.
+    dawak::shared::Deadlines deadlines;
+    deadlines.connectMs = 800;
+    deadlines.readMs = 1500;
+    QJsonObject reply;
     QString error;
-    if (!dawak::shared::readToken(dataDir, &token, &error)) {
+    if (!dawak::shared::callService(dataDir, QStringLiteral("ping"), QJsonObject(), &reply, &error,
+                                    deadlines)) {
         result.detail = QStringLiteral("unavailable (%1)").arg(error);
         return result;
     }
-    QLocalSocket socket;
-    socket.connectToServer(dawak::shared::socketNameFor(dataDir));
-    if (!socket.waitForConnected(500)) {
-        result.detail = QStringLiteral("unavailable (%1)").arg(socket.errorString());
-        return result;
-    }
-    socket.write(dawak::shared::makeRequest(token, QStringLiteral("ping")));
-    socket.flush();
-    if (!socket.waitForReadyRead(900)) {
-        result.detail = QStringLiteral("no answer (%1)").arg(socket.errorString());
-        socket.disconnectFromServer();
-        return result;
-    }
-    QJsonObject reply;
-    if (!dawak::shared::parseReply(socket.readAll(), &reply, &error)) {
-        result.detail = QStringLiteral("unreadable answer (%1)").arg(error);
-        socket.disconnectFromServer();
-        return result;
-    }
-    socket.disconnectFromServer();
-    if (reply.value(QStringLiteral("status")).toString() == QLatin1String("ok")) {
-        result.ok = true;
-        result.schemaVersion = reply.value(QStringLiteral("schema_version")).toInt();
-        result.detail = QStringLiteral("ok (schema %1)").arg(result.schemaVersion);
-        return result;
-    }
-    result.detail = QStringLiteral("refused (%1)").arg(reply.value(QStringLiteral("reason")).toString());
+    result.ok = true;
+    result.schemaVersion = reply.value(QStringLiteral("schema_version")).toInt();
+    result.detail = QStringLiteral("ok (schema %1)").arg(result.schemaVersion);
     return result;
 }
 
@@ -847,33 +835,16 @@ QString currencyWord()
 bool searchCatalogue(const QString &dataDir, const QString &text, int limit,
                      QVector<CatalogueRow> *rows, int *catalogueSize, QString *error)
 {
-    QString token;
-    if (!dawak::shared::readToken(dataDir, &token, error))
-        return false;
     QJsonObject extra;
     extra.insert(QStringLiteral("query"), text);
     extra.insert(QStringLiteral("limit"), limit);
 
-    QLocalSocket socket;
-    socket.connectToServer(dawak::shared::socketNameFor(dataDir));
-    if (!socket.waitForConnected(500)) {
-        *error = QStringLiteral("no service (%1)").arg(socket.errorString());
-        return false;
-    }
-    socket.write(dawak::shared::makeRequest(token, QStringLiteral("search"), extra));
-    socket.flush();
-    if (!socket.waitForReadyRead(3000)) {
-        *error = QStringLiteral("no answer (%1)").arg(socket.errorString());
-        return false;
-    }
     QJsonObject reply;
-    if (!dawak::shared::parseReply(socket.readAll(), &reply, error))
+    // A search is a read: a short deadline is enough, and the person can type
+    // again rather than wait on a service that is not answering.
+    if (!dawak::shared::callService(dataDir, QStringLiteral("search"), extra, &reply, error,
+                                    dawak::shared::deadlinesFor(QStringLiteral("search"))))
         return false;
-    socket.disconnectFromServer();
-    if (reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
-        *error = reply.value(QStringLiteral("reason")).toString();
-        return false;
-    }
     if (catalogueSize)
         *catalogueSize = reply.value(QStringLiteral("catalogue_size")).toInt();
     if (rows) {
@@ -903,29 +874,81 @@ bool searchCatalogue(const QString &dataDir, const QString &text, int limit,
     return true;
 }
 
+// One attempt at a money action has one name.
+//
+// The service counts an attempt by the key it carries, so the same attempt
+// arriving twice is one sale and not two. The key belongs to the attempt, not
+// to the command: pressing the button again after a failure is the same
+// attempt and keeps its name, while selling the same basket to the next
+// customer is a new one and gets a new name. So a key is remembered against
+// the exact request it was made for, and forgotten the moment that request
+// succeeds.
+QHash<QString, QPair<QString, QString>> g_requestKeys;
+
+QString requestKeyFor(const QString &command, const QJsonObject &request)
+{
+    const QString fingerprint = QString::fromLatin1(
+        QCryptographicHash::hash(QJsonDocument(request).toJson(QJsonDocument::Compact),
+                                 QCryptographicHash::Sha1)
+            .toHex());
+    const auto found = g_requestKeys.constFind(command);
+    if (found != g_requestKeys.constEnd() && found->first == fingerprint)
+        return found->second;
+    const QString key = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    g_requestKeys.insert(command, qMakePair(fingerprint, key));
+    return key;
+}
+
+void forgetRequestKey(const QString &command)
+{
+    g_requestKeys.remove(command);
+}
+
+// What the window says when the service refuses. The code is for the log; the
+// person gets a sentence in the language the window is in.
+QString serviceFailureText(const QString &reason)
+{
+    return dawak::shared::failureTextFor(reason, g_lang == Lang::Arabic);
+}
+
 // One request to the service, one answer. Every caller that talks to the
-// service goes through this, so the socket handling exists once.
+// service goes through this, so the socket handling exists once, in
+// service_client.h, where it is tested against a service that answers badly.
+//
+// A refusal is a failure here, not a success with a field in it: three of the
+// callers used to check the status themselves and one of them forgot, which is
+// how a refused write became a done one. The reply is still handed back, so a
+// caller that knows a particular refusal by name can still say what it means.
 bool serviceCall(const QString &dataDir, const QString &command, const QJsonObject &extra,
                  QJsonObject *reply, QString *error)
 {
-    QString token;
-    if (!dawak::shared::readToken(dataDir, &token, error))
-        return false;
-    QLocalSocket socket;
-    socket.connectToServer(dawak::shared::socketNameFor(dataDir));
-    if (!socket.waitForConnected(500)) {
-        *error = QStringLiteral("no service (%1)").arg(socket.errorString());
+    QJsonObject answer;
+    QString reason;
+    const bool ok = dawak::shared::callService(dataDir, command, extra, &answer, &reason,
+                                               dawak::shared::deadlinesFor(command));
+    if (!answer.isEmpty() && reply)
+        *reply = answer;
+    if (!ok) {
+        // The code goes where a person can look it up, and the window shows a
+        // sentence. Without this line, a refusal leaves no trace at all.
+        appendLog(QStringLiteral("service"),
+                  QStringLiteral("%1 refused or failed: %2").arg(command, reason));
+        if (error) {
+            // "The shop said no" and "the program is not there" are different
+            // things to a person at the counter: the first is about the work,
+            // the second is about the machine. The prefix carries that
+            // difference to whoever writes the sentence on the screen.
+            const bool transport =
+                reason.startsWith(QLatin1String("no-service"))
+                || reason.startsWith(QLatin1String("no-answer"))
+                || reason.startsWith(QLatin1String("closed"))
+                || reason.startsWith(QLatin1String("cut-short"))
+                || reason.startsWith(QLatin1String("unsent"));
+            *error = (transport ? QStringLiteral("transport:") : QString())
+                     + serviceFailureText(reason);
+        }
         return false;
     }
-    socket.write(dawak::shared::makeRequest(token, command, extra));
-    socket.flush();
-    if (!socket.waitForReadyRead(5000)) {
-        *error = QStringLiteral("no answer (%1)").arg(socket.errorString());
-        return false;
-    }
-    if (!dawak::shared::parseReply(socket.readAll(), reply, error))
-        return false;
-    socket.disconnectFromServer();
     return true;
 }
 
@@ -1207,9 +1230,12 @@ bool postSaleToService(const QString &dataDir, const QVector<CartLine> &lines,
     extra.insert(QStringLiteral("payments"), payments);
     if (!customerId.isEmpty())
         extra.insert(QStringLiteral("customer_id"), customerId);
+    extra.insert(QStringLiteral("request_key"),
+                 requestKeyFor(QStringLiteral("post_sale"), extra));
     QJsonObject reply;
     if (!serviceCall(dataDir, QStringLiteral("post_sale"), extra, &reply, error))
         return false;
+    forgetRequestKey(QStringLiteral("post_sale"));
     if (reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
         *error = reply.value(QStringLiteral("reason")).toString();
         return false;
@@ -1243,7 +1269,10 @@ QString reasonTextFor(const QString &code)
         if (code == QLatin1String(kReasonOptions[index].code))
             return S(kReasonOptions[index].ar, kReasonOptions[index].en);
     }
-    return code;
+    // A record can carry a reason this version does not know - one written by a
+    // later version, or by an import. The code is not a sentence: it was shown
+    // to the cashier in English inside an Arabic window.
+    return S("سبب غير مسجل", "Reason not recorded");
 }
 
 // A small modal: pick the reason from the short list, or type one. Returns
@@ -2004,9 +2033,11 @@ bool voidSaleInService(const QString &dataDir, const QString &saleId, const QStr
     extra.insert(QStringLiteral("sale_id"), saleId);
     extra.insert(QStringLiteral("reason_code"), reasonCode);
     extra.insert(QStringLiteral("reason"), reason);
+    extra.insert(QStringLiteral("request_key"), requestKeyFor(QStringLiteral("void_sale"), extra));
     QJsonObject reply;
     if (!serviceCall(dataDir, QStringLiteral("void_sale"), extra, &reply, error))
         return false;
+    forgetRequestKey(QStringLiteral("void_sale"));
     if (reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
         *error = reply.value(QStringLiteral("reason")).toString();
         return false;
@@ -2034,9 +2065,11 @@ bool returnSaleInService(const QString &dataDir, const QString &saleId,
     extra.insert(QStringLiteral("lines"), array);
     extra.insert(QStringLiteral("reason_code"), reasonCode);
     extra.insert(QStringLiteral("reason"), reason);
+    extra.insert(QStringLiteral("request_key"), requestKeyFor(QStringLiteral("return_sale"), extra));
     QJsonObject reply;
     if (!serviceCall(dataDir, QStringLiteral("return_sale"), extra, &reply, error))
         return false;
+    forgetRequestKey(QStringLiteral("return_sale"));
     if (reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
         *error = reply.value(QStringLiteral("reason")).toString();
         return false;
@@ -2053,9 +2086,14 @@ bool returnSaleInService(const QString &dataDir, const QString &saleId,
 // the version string came out as "Dawak 0 1 0" and a date can swap its parts.
 // Each Latin or numeric run is isolated as left-to-right, and drawn in a Latin
 // face so its dots and digits are shaped by a font that has them.
+// U+2066 and U+2069 are the isolate controls: they wall the run off from the
+// paragraph around it without the reordering edge cases the old embedding
+// controls (U+202A/U+202C) have, and they are what Qt and modern Windows
+// expect. A price followed by an Arabic unit is exactly the case that goes
+// wrong with an embedding and does not with an isolate.
 QString ltrIsolate(const QString &text)
 {
-    return QChar(0x202A) + text + QChar(0x202C);
+    return QChar(0x2066) + text + QChar(0x2069);
 }
 
 // The gap between what the drawer should hold and what was counted, with its
@@ -2259,7 +2297,7 @@ QString isolateRuns(const QString &text)
             }
         }
         if (hasLatin)
-            out += QChar(0x202A) + run + QChar(0x202C);
+            out += QChar(0x2066) + run + QChar(0x2069);
         else
             out += run;
         run.clear();
@@ -2979,7 +3017,7 @@ dawak::printing::PrintOutcome printImage(const QImage &image,
                 : S("لم يُجهَّز الإيصال للطابعة.", "The receipt could not be prepared for the printer.");
         return outcome;
     }
-    return sendRawToQueue(bytes, profile.queueName);
+    return sendRawToQueue(bytes, profile.queueName, documentName);
 }
 
 // The receipt as the printer will burn it: drawn at the head's own dot width,
@@ -5684,9 +5722,9 @@ private:
                     }
                     break;
                 }
-                grouped += QChar(0x202A);
+                grouped += QChar(0x2066);
                 grouped += plain.mid(index, end - index);
-                grouped += QChar(0x202C);
+                grouped += QChar(0x2069);
                 index = end;
             }
             const QString &lineText = grouped;
@@ -7023,6 +7061,8 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
         extra.insert(QStringLiteral("customer_id"), state->customerId);
         extra.insert(QStringLiteral("kind"), kind);
         extra.insert(QStringLiteral("amount_piasters"), amount);
+        extra.insert(QStringLiteral("request_key"),
+                     requestKeyFor(QStringLiteral("customer_entry_save"), extra));
         QJsonObject reply;
         QString error;
         chargeButton->setEnabled(false);
@@ -7040,6 +7080,7 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
             loadCustomer(state->customerId);
             return;
         }
+        forgetRequestKey(QStringLiteral("customer_entry_save"));
         const QJsonObject written = reply.value(QStringLiteral("entry")).toObject();
         // The panel is reloaded before the note speaks, so the balance on the
         // page and the sentence about it are the same fact.
@@ -7146,6 +7187,8 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
                          extra.insert(QStringLiteral("phone"), phone->text().trimmed());
                          extra.insert(QStringLiteral("address"), address->text().trimmed());
                          extra.insert(QStringLiteral("note"), note->text().trimmed());
+                         extra.insert(QStringLiteral("request_key"),
+                                      requestKeyFor(QStringLiteral("customer_save"), extra));
                          QJsonObject reply;
                          QString error;
                          saveButton->setEnabled(false);
@@ -7171,9 +7214,15 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
                              }
                              return;
                          }
+                         forgetRequestKey(QStringLiteral("customer_save"));
                          showCustomer(reply.value(QStringLiteral("customer")).toObject());
                          fillHistory(state->customerId);
                          find(search->text());
+                         // A save that landed says so, in words, where the form
+                         // was: the panel reloading is not the same as being
+                         // told the record is kept.
+                         setLeadText(panelNote,
+                                     S("حُفظ العميل.", "The customer was saved."));
                      });
 
     showCustomer(QJsonObject());
@@ -7188,6 +7237,11 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
 // so nothing is lost when the sentence is all he sees.
 QString tillMessage(const QString &error)
 {
+    // A service that did not answer is not the shop refusing the work. The
+    // sentence for it was written where the failure was known, and it is passed
+    // through here rather than being turned into "nothing was saved".
+    if (error.startsWith(QLatin1String("transport:")))
+        return error.mid(10);
     const QStringList parts = error.split(QLatin1Char(':'));
     const QString code = parts.value(0);
     auto arg = [&parts](int index) { return parts.value(index); };
@@ -9401,13 +9455,8 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
                          status->setText(S("حُفظت الفاتورة.", "The invoice was saved."));
                      });
 
-    // What was printed on this run, so the same slip pressed twice says so.
-    // A reprint is allowed - the paper may have jammed - but it is named, so a
-    // second receipt is never a surprise on the counter.
-    static QSet<int> printedSaleNumbers;
-
     QObject::connect(printButton, &QPushButton::clicked, page,
-                     [state, status, printButton]() {
+                     [state, status, printButton, dataDir]() {
                          if (state->lastSale.isEmpty())
                              return;
                          const dawak::printing::PrinterProfile profile = loadPrinterProfile();
@@ -9415,12 +9464,36 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
                              renderReceiptForPrinter(state->lastSale, printButton->font(), profile);
                          const int number =
                              state->lastSale.value(QStringLiteral("number")).toInt();
-                         const bool reprint = printedSaleNumbers.contains(number);
+                         // The attempt is the sale: the same sale printed
+                         // twice is the same document in the queue, which is
+                         // how a retry after a timeout is recognised instead
+                         // of arriving as a second receipt.
+                         const QString attempt =
+                             state->lastSale.value(QStringLiteral("sale_id")).toString();
                          const dawak::printing::PrintOutcome outcome =
                              printImage(sheet, profile,
-                                        QStringLiteral("DAWAK receipt %1").arg(number));
+                                        attempt.isEmpty()
+                                            ? QStringLiteral("DAWAK receipt %1").arg(number)
+                                            : attempt);
                          if (outcome.submitted) {
-                             printedSaleNumbers.insert(number);
+                             // Whether this is a reprint is asked of the sale in
+                             // the database, not of this run's memory: the
+                             // paper jam and the reprint have a restart between
+                             // them, and a count kept in the window forgot.
+                             QJsonObject printedExtra;
+                             printedExtra.insert(QStringLiteral("sale_id"),
+                                                 state->lastSale.value(QStringLiteral("sale_id"))
+                                                     .toString());
+                             QJsonObject printedReply;
+                             QString printedError;
+                             bool reprint = false;
+                             if (serviceCall(dataDir, QStringLiteral("receipt_mark_printed"),
+                                             printedExtra, &printedReply, &printedError)) {
+                                 reprint = printedReply.value(QStringLiteral("already_printed"))
+                                               .toBool();
+                             } else {
+                                 logBehindTheCounter("receipt_mark_printed failed", printedError);
+                             }
                              logBehindTheCounter("receipt submitted to printer",
                                                  QStringLiteral("%1 via %2")
                                                      .arg(number)
@@ -9762,6 +9835,8 @@ QWidget *buildSettings(const QFont &heading, const QFont &body, const QFont &sma
                            signInRequired->isChecked() ? QStringLiteral("1") : QStringLiteral("0"));
         request.insert(QStringLiteral("delivery_posts_sale"),
                        postsSale->isChecked() ? QStringLiteral("1") : QStringLiteral("0"));
+        request.insert(QStringLiteral("request_key"),
+                       requestKeyFor(QStringLiteral("settings_save"), request));
         QJsonObject reply;
         QString failure;
         if (!serviceCall(dataDir, QStringLiteral("settings_save"), request, &reply, &failure)
@@ -9772,6 +9847,7 @@ QWidget *buildSettings(const QFont &heading, const QFont &body, const QFont &sma
             note->setStyleSheet(QStringLiteral("color: #B4232F; background: transparent;"));
             return;
         }
+        forgetRequestKey(QStringLiteral("settings_save"));
         // The slip and the header band read this copy, so a receipt saved right
         // after this click carries what was just typed.
         g_shop = shopDetailsFrom(reply.value(QStringLiteral("settings")).toObject());
@@ -10583,6 +10659,8 @@ void showMedicineForm(QWidget *parent, const QFont &heading, const QFont &body, 
                          if (editing)
                              extra.insert(QStringLiteral("medicine_id"),
                                           existing.value(QStringLiteral("medicine_id")));
+                         extra.insert(QStringLiteral("request_key"),
+                                      requestKeyFor(QStringLiteral("medicine_save"), extra));
                          QJsonObject reply;
                          QString error;
                          save->setEnabled(false);
@@ -10609,6 +10687,7 @@ void showMedicineForm(QWidget *parent, const QFont &heading, const QFont &body, 
                              }
                              return;
                          }
+                         forgetRequestKey(QStringLiteral("medicine_save"));
                          dialog->accept();
                          onSaved();
                      });
@@ -12118,6 +12197,9 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
                          QJsonObject extra;
                          extra.insert(QStringLiteral("supplier_id"), state->supplierId);
                          extra.insert(QStringLiteral("amount_piasters"), amount);
+                         extra.insert(QStringLiteral("request_key"),
+                                      requestKeyFor(QStringLiteral("supplier_payment_save"),
+                                                    extra));
                          QJsonObject reply;
                          QString error;
                          payButton->setEnabled(false);
@@ -12137,6 +12219,7 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
                              loadSupplier(state->supplierId);
                              return;
                          }
+                         forgetRequestKey(QStringLiteral("supplier_payment_save"));
                          const QJsonObject written =
                              reply.value(QStringLiteral("payment")).toObject();
                          // The page and the list are reloaded before the note
@@ -13279,6 +13362,14 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
     expectedNote->setWordWrap(true);
     closeLayout->addWidget(expectedNote);
 
+    // What the day took, split by how it was paid. The drawer is the cash half
+    // and only the cash half, so the two figures sit side by side where the
+    // count is typed: a cashier comparing the drawer with a single total that
+    // included the cards would come up short by the card takings every night.
+    auto *takingsLine = makeLabel(QString(), small, kInk);
+    takingsLine->setWordWrap(true);
+    closeLayout->addWidget(takingsLine);
+
     auto *countRow = new QWidget;
     countRow->setStyleSheet(QStringLiteral("background: transparent;"));
     auto *countLayout = new QHBoxLayout;
@@ -13673,8 +13764,8 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
     // worked out here: the figure starts either from the cash the shop typed in
     // Settings or from what it counted at the close before this one, and the
     // program says which in words under the number.
-    auto showClose = [expectedLabel, expectedNote, counted, closeButton, countRow, closeLine,
-                      closeDayLabel, closeRow](const QJsonObject &reply) {
+    auto showClose = [expectedLabel, expectedNote, takingsLine, counted, closeButton, countRow,
+                      closeLine, closeDayLabel, closeRow](const QJsonObject &reply) {
         const QJsonObject previewFigures = reply.value(QStringLiteral("preview")).toObject();
         const QJsonObject closed = reply.value(QStringLiteral("closed")).toObject();
         const QString day = previewFigures.value(QStringLiteral("day")).toString();
@@ -13683,6 +13774,14 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
         const int expected = previewFigures.value(QStringLiteral("expected_cash_piasters")).toInt();
         expectedLabel->setText(S("المتوقع في الدرج: ", "Expected in the drawer: ")
                                + moneyText(expected) + currencyWord());
+        const QJsonObject figures = previewFigures.value(QStringLiteral("figures")).toObject();
+        const int cashToday = figures.value(QStringLiteral("today_cash_piasters")).toInt()
+                              - figures.value(QStringLiteral("today_cash_refunded_piasters")).toInt();
+        const int cardToday = previewFigures.value(QStringLiteral("day_card_piasters")).toInt();
+        takingsLine->setText(S("نقد اليوم: %1 ج.م    ·    بطاقة: %2 ج.م    (البطاقة ليست في الدرج)",
+                               "Cash today: %1 EGP    ·    Card: %2 EGP    (the card money is not "
+                               "in the drawer)")
+                                 .arg(moneyText(cashToday), moneyText(cardToday)));
         const QString startsFrom =
             previewFigures.value(QStringLiteral("starts_from")).toString();
         const QJsonObject previous = previewFigures.value(QStringLiteral("previous")).toObject();
@@ -14433,6 +14532,10 @@ QWidget *buildReports(const QFont &heading, const QFont &body, const QFont &smal
         QJsonObject bundle;
         QString key;
         ReportView view;
+        // Whether the last read of the reports worked. A page that failed to
+        // read and draws zeros is a page that says the shop sold nothing today.
+        bool loaded = false;
+        QString failure;
     };
     auto *state = new ReportsState;
     state->key = QStringLiteral("sales_by_day");
@@ -14442,14 +14545,21 @@ QWidget *buildReports(const QFont &heading, const QFont &body, const QFont &smal
         QString error;
         if (!serviceCall(dataDir, QStringLiteral("reports_bundle"), QJsonObject(), &reply, &error)) {
             logBehindTheCounter("reports_bundle failed", error);
+            state->loaded = false;
+            state->failure = error;
             return false;
         }
         if (reply.value(QStringLiteral("status")).toString() != QLatin1String("ok")) {
             logBehindTheCounter("reports_bundle refused",
                                 reply.value(QStringLiteral("reason")).toString());
+            state->loaded = false;
+            state->failure = serviceFailureText(
+                reply.value(QStringLiteral("reason")).toString());
             return false;
         }
         state->bundle = reply.value(QStringLiteral("reports")).toObject();
+        state->loaded = true;
+        state->failure.clear();
         return true;
     };
 
@@ -14457,6 +14567,26 @@ QWidget *buildReports(const QFont &heading, const QFont &body, const QFont &smal
                    printButton, statusLabel, body, small]() {
         state->view = reportView(state->key, state->bundle);
         const ReportView &view = state->view;
+        // A report that could not be read says so, in words, and prints nothing.
+        // Zero rows and zero totals are what a shop with no sales looks like,
+        // and the two must not be the same picture.
+        if (!state->loaded) {
+            titleLabel->setText(view.title);
+            windowLabel->clear();
+            headlineLabel->clear();
+            headlineLabel->setVisible(false);
+            table->clear();
+            table->setRowCount(0);
+            table->setColumnCount(0);
+            table->setVisible(false);
+            notesLabel->setText(S("تعذّرت قراءة التقارير: ", "The reports could not be read: ")
+                                + (state->failure.isEmpty()
+                                       ? S("البرنامج لم يجب.", "the program did not answer.")
+                                       : state->failure));
+            printButton->setEnabled(false);
+            statusLabel->clear();
+            return;
+        }
         titleLabel->setText(view.title);
         windowLabel->setText(view.window);
         headlineLabel->setText(view.headline);
@@ -14811,7 +14941,16 @@ QWidget *buildDelivery(const QFont &heading, const QFont &body, const QFont &sma
     results->setColumnWidth(3, 110);
     results->setColumnWidth(4, 110);
     results->setColumnWidth(5, 90);
-    results->setColumnWidth(6, 100);
+    // The state column carries "مسلَّم بلا فاتورة" / "Delivered, no sale" as
+    // well as the short states, so its width comes from the widest text it can
+    // hold in this language's own font - a number that fit "تم التسليم" cut the
+    // longer one off at "مسلَّم بلا فات...".
+    {
+        const QFontMetrics metrics(results->font());
+        const int widest = qMax(metrics.horizontalAdvance(S("مسلَّم بلا فاتورة", "Delivered, no sale")),
+                                metrics.horizontalAdvance(S("تم التسليم", "Delivered")));
+        results->setColumnWidth(6, widest + 26);
+    }
     results->setColumnWidth(7, 90);
     results->horizontalHeader()->setMinimumSectionSize(50);
     results->horizontalHeader()->setFixedHeight(34);
@@ -15182,8 +15321,25 @@ QWidget *buildDelivery(const QFont &heading, const QFont &body, const QFont &sma
                                          ltrIsolate(order.value(QStringLiteral("phone")).toString())));
             results->setItem(row, 5, new QTableWidgetItem(
                                          moneyText(order.value(QStringLiteral("total_piasters")).toInt())));
-            results->setItem(row, 6, new QTableWidgetItem(
-                                         deliveryStateText(order.value(QStringLiteral("status")).toString())));
+            // An order that went out without its sale posting says so on its
+            // own row, not only in the count above: the shop has to be able to
+            // point at the order.
+            const QString saleError = order.value(QStringLiteral("sale_error")).toString();
+            // One fact in the cell, not a state and a note beside it: the
+            // column is as wide as its text, and an appended marker was cut off
+            // to "\u00B7 \u0628\u0640..." on the first row that had one.
+            const QString stateText = deliveryStateText(order.value(QStringLiteral("status")).toString());
+            auto *stateItem = new QTableWidgetItem(
+                saleError.isEmpty()
+                    ? stateText
+                    : (order.value(QStringLiteral("status")).toString() == QLatin1String("delivered")
+                           ? S("مسلَّم بلا فاتورة", "Delivered, no sale")
+                           : stateText + QStringLiteral(" \u00B7 ") + S("بلا فاتورة", "no sale")));
+            if (!saleError.isEmpty()) {
+                stateItem->setForeground(kCardOrange);
+                stateItem->setToolTip(saleError);
+            }
+            results->setItem(row, 6, stateItem);
             results->setItem(row, 7, new QTableWidgetItem(
                                          isolateRuns(order.value(QStringLiteral("driver")).toString())));
             auto *idItem = results->item(row, 0);
@@ -15222,6 +15378,27 @@ QWidget *buildDelivery(const QFont &heading, const QFont &body, const QFont &sma
                 if (count > 0)
                     line += QStringLiteral(" \u00B7 ") + deliveryStateText(QLatin1String(key))
                             + QStringLiteral(" ") + QString::number(count);
+            }
+            // The orders that went out and did not reach the till. The day's
+            // takings are short by them, and a short figure with nothing beside
+            // it reads as a cashier who took the difference, so it is said here
+            // in the same line as the day's deliveries, with the money.
+            const int unposted = summary.value(QStringLiteral("unposted_orders")).toInt();
+            if (unposted > 0) {
+                // Counted the way Arabic counts, not a numeral in front of a
+                // singular: "طلب واحد بلا فاتورة", not "1 مسلَّمة".
+                line += QStringLiteral(" \u00B7 ")
+                        + (g_lang == Lang::Arabic
+                               ? dawak::shared::arabicCount(unposted, "طلب واحد بلا فاتورة",
+                                                            "طلبان بلا فاتورة",
+                                                            "طلبات بلا فاتورة",
+                                                            "طلبًا بلا فاتورة")
+                               : dawak::shared::englishCount(unposted,
+                                                             "delivered order with no sale",
+                                                             "delivered orders with no sale"))
+                        + S(" (بمبلغ ", " (worth ")
+                        + moneyText(summary.value(QStringLiteral("unposted_piasters")).toInt())
+                        + currencyWord() + QStringLiteral(")");
             }
         }
         setLeadText(summaryLine, line);

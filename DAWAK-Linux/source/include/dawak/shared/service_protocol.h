@@ -100,6 +100,31 @@ inline QString normalizeSearchText(const QString &input)
     return out.trimmed();
 }
 
+// Whether a command writes something the shop would have to undo. These are
+// the commands that are worth asking twice about: a read that arrives twice
+// costs nothing, and a write that arrives twice sells the medicine twice.
+inline bool writesData(const QString &command)
+{
+    static const char *const kWriting[] = {
+        "post_sale",        "return_sale",          "void_sale",
+        "customer_entry_save", "customer_save",     "supplier_payment_save",
+        "supplier_save",    "purchase_save",        "purchase_receive",
+        "receive_stock",    "stock_take_save",      "expense_save",
+        "expense_delete",   "settings_save",        "delivery_save",
+        "delivery_status",  "staff_save",           "staff_remove",
+        "staff_permissions_save", "medicine_save",  "medicine_price",
+        "catalogue_import", "backup_create",        "backup_restore",
+        "day_close_save",   "templates_save",       "purchase_return_save",
+        "receipt_mark_printed",
+        "supplier_payment_save",
+    };
+    for (const char *name : kWriting) {
+        if (command == QLatin1String(name))
+            return true;
+    }
+    return false;
+}
+
 inline QByteArray makeRequest(const QString &token, const QString &command,
                               const QJsonObject &extra = QJsonObject())
 {

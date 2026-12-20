@@ -13,6 +13,39 @@ bool MonoBitmap::dotAt(int x, int y) const
     return (static_cast<unsigned char>(packed.at(index)) >> bit) & 0x01;
 }
 
+bool MonoBitmap::isValid() const
+{
+    if (isNull())
+        return false;
+    if (packed.size() != bytesPerRow() * heightDots)
+        return false;
+    const int usedBits = widthDots % 8;
+    if (usedBits != 0) {
+        // The unused bits at the end of every row must be clear.
+        const unsigned char spare = static_cast<unsigned char>(0xFF >> usedBits);
+        for (int y = 0; y < heightDots; ++y) {
+            const unsigned char last =
+                static_cast<unsigned char>(packed.at(y * bytesPerRow() + bytesPerRow() - 1));
+            if ((last & spare) != 0)
+                return false;
+        }
+    }
+    return true;
+}
+
+int MonoBitmap::inkDots() const
+{
+    if (!isValid())
+        return 0;
+    int count = 0;
+    for (int y = 0; y < heightDots; ++y) {
+        const char *row = packed.constData() + y * bytesPerRow();
+        for (int index = 0; index < bytesPerRow(); ++index)
+            count += __builtin_popcount(static_cast<unsigned char>(row[index]));
+    }
+    return count;
+}
+
 MonoBitmap toMonoBitmap(const QImage &image, int threshold)
 {
     MonoBitmap bitmap;

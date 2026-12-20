@@ -80,6 +80,16 @@ QByteArray encodeRasterReceipt(const MonoBitmap &bitmap, const PrinterProfile &p
         return fail("printer-width-unknown");
     if (bitmap.isNull())
         return fail("receipt-empty");
+    // The packed rows are read straight through below, so they are checked
+    // first: a row that is short is a read past the end of the buffer, and
+    // padding that carries dots is a stripe of noise down the paper.
+    if (!bitmap.isValid())
+        return fail("receipt-bitmap-invalid");
+    // A slip with no dots on it is a metre of blank paper and a cut. Something
+    // went wrong upstream - an empty sale, a drawing that never happened - and
+    // printing nothing is the honest answer.
+    if (bitmap.inkDots() == 0)
+        return fail("receipt-blank");
     // A receipt wider than the head is a receipt with its right edge cut off,
     // and on this paper the right edge is where the price sits.
     if (bitmap.widthDots > profile.printableDots)

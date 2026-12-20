@@ -16,8 +16,13 @@ namespace dawak::printing {
 
 // Hands the bytes to the named queue as a RAW document.
 //
-// A true "submitted" means the spooler took the bytes. It does not mean the
-// printer understood them and it certainly does not mean paper came out.
-PrintOutcome sendRawToQueue(const QByteArray &bytes, const QString &queueName);
+// A true "submitted" means the spooler took the bytes, closed the page and
+// closed the document - every one of those answers is checked. It does not mean
+// the printer understood them and it certainly does not mean paper came out.
+//
+// The attempt id names the document in the queue, so a retry of the same
+// attempt after a timeout is the same document rather than a second receipt.
+PrintOutcome sendRawToQueue(const QByteArray &bytes, const QString &queueName,
+                            const QString &attemptId);
 
 } // namespace dawak::printing

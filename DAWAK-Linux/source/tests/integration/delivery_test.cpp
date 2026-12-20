@@ -618,6 +618,109 @@ int main(int argc, char *argv[])
           "the day takes in the medicines and no fare",
           QStringLiteral("%1 / %2").arg(freeCount).arg(freeTotal));
 
+    // --- a move from a screen that has gone stale ---------------------------
+    // Two people looking at the same order: the second one to press is told the
+    // order moved, instead of undoing the first one's work with a state it read
+    // minutes ago.
+    {
+        QJsonArray staleLines;
+        staleLines.append(orderLine(panadol, 1));
+        const QJsonObject staleOrder =
+            exchange(dataDir, token, QStringLiteral("delivery_save"),
+                     orderFields(QStringLiteral("سامي"), QStringLiteral("01011223344"),
+                                 QStringLiteral("شارع"), QStringLiteral("أول المدينة"), 0,
+                                 staleLines),
+                     &error)
+                .value(QStringLiteral("order"))
+                .toObject();
+        const QString staleId = staleOrder.value(QStringLiteral("order_id")).toString();
+        moveOrder(staleId, QStringLiteral("out"));
+        QJsonObject staleRequest;
+        staleRequest.insert(QStringLiteral("order_id"), staleId);
+        staleRequest.insert(QStringLiteral("status"), QStringLiteral("preparing"));
+        staleRequest.insert(QStringLiteral("expected_status"), QStringLiteral("new"));
+        const QJsonObject staleReply =
+            exchange(dataDir, token, QStringLiteral("delivery_status"), staleRequest, &error);
+        check(staleReply.value(QStringLiteral("status")).toString() != QLatin1String("ok"),
+              "a move from a stale screen is refused",
+              staleReply.value(QStringLiteral("status")).toString());
+        check(staleReply.value(QStringLiteral("reason")).toString().startsWith(
+                  QStringLiteral("delivery-changed")),
+              "and it says the order changed",
+              staleReply.value(QStringLiteral("reason")).toString());
+    }
+
+    // --- a closed day cannot be rewritten by dragging a status back ---------
+    // The day is signed off at the close. Undoing a sale it counted would make
+    // the closed figures and the sales behind them disagree, and the difference
+    // would look like a cashier who took it.
+    {
+        QJsonObject closeRequest;
+        closeRequest.insert(QStringLiteral("day"), QDate::currentDate().toString(Qt::ISODate));
+        closeRequest.insert(QStringLiteral("counted_cash_piasters"), 0);
+        const QJsonObject closed =
+            exchange(dataDir, token, QStringLiteral("day_close_save"), closeRequest, &error);
+        check(closed.value(QStringLiteral("status")).toString() == QLatin1String("ok"),
+              "the day is closed", error);
+        QJsonObject rewriteRequest;
+        rewriteRequest.insert(QStringLiteral("order_id"),
+                              freeOrder.value(QStringLiteral("order_id")).toString());
+        rewriteRequest.insert(QStringLiteral("status"), QStringLiteral("returned"));
+        const QJsonObject rewriteReply =
+            exchange(dataDir, token, QStringLiteral("delivery_status"), rewriteRequest, &error);
+        check(rewriteReply.value(QStringLiteral("status")).toString() != QLatin1String("ok"),
+              "a delivered order cannot be dragged back over a closed day",
+              rewriteReply.value(QStringLiteral("status")).toString());
+        check(rewriteReply.value(QStringLiteral("reason")).toString().startsWith(
+                  QStringLiteral("day-closed")),
+              "and the refusal names the closed day",
+              rewriteReply.value(QStringLiteral("reason")).toString());
+    }
+
+    // --- the day's deliveries name the ones that posted no sale -------------
+    // The money the shop took and the till did not see has to be countable, or
+    // the day reads short with nothing to explain it.
+    {
+        // An order asking for more of a counted medicine than the shelf holds:
+        // the delivery stands - the driver did come back - and the sale cannot
+        // post, which is the case the count exists for.
+        QJsonArray lateLines;
+        lateLines.append(orderLine(scarce, 500));
+        const QJsonObject lateOrder =
+            exchange(dataDir, token, QStringLiteral("delivery_save"),
+                     orderFields(QStringLiteral("نادية"), QStringLiteral("01055667788"),
+                                 QStringLiteral("شارع"), QStringLiteral("أول المدينة"), 0,
+                                 lateLines),
+                     &error)
+                .value(QStringLiteral("order"))
+                .toObject();
+        const QJsonObject lateDelivered =
+            moveOrder(lateOrder.value(QStringLiteral("order_id")).toString(),
+                      QStringLiteral("delivered"));
+        check(lateDelivered.value(QStringLiteral("sale_id")).toString().isEmpty(),
+              "an order the shelf cannot cover posts no sale",
+              lateDelivered.value(QStringLiteral("sale_id")).toString());
+        check(!lateDelivered.value(QStringLiteral("sale_error")).toString().isEmpty(),
+              "and says so on the order itself",
+              lateDelivered.value(QStringLiteral("sale_error")).toString());
+    }
+    {
+        QJsonObject summaryRequest;
+        summaryRequest.insert(QStringLiteral("day"), QDate::currentDate().toString(Qt::ISODate));
+        // The day's deliveries come back with their summary on the list, which
+        // is where a screen reads it.
+        const QJsonObject list = exchange(dataDir, token, QStringLiteral("delivery_list"),
+                                          summaryRequest, &error);
+        const QJsonObject summary = list.value(QStringLiteral("summary")).toObject();
+        check(list.value(QStringLiteral("status")).toString() == QLatin1String("ok"),
+              "the day's deliveries are counted", error);
+        check(summary.contains(QStringLiteral("unposted_orders")),
+              "and the count of deliveries that posted no sale is part of it");
+        check(summary.value(QStringLiteral("unposted_orders")).toInt() >= 1,
+              "with the order that could not post named in it",
+              QString::number(summary.value(QStringLiteral("unposted_orders")).toInt()));
+    }
+
     service.terminate();
     service.waitForFinished(5000);
     std::printf("\n%d failure(s)\n", g_failures);

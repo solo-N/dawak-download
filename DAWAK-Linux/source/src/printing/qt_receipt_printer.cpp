@@ -57,6 +57,22 @@ PrintOutcome printReceiptWithDriver(const QImage &receipt, const PrinterProfile 
     const double heightMm = widthMm * double(receipt.height()) / double(receipt.width());
     const QPageSize page(QSizeF(widthMm, heightMm), QPageSize::Millimeter,
                          QStringLiteral("DAWAK receipt"), QPageSize::ExactMatch);
+    // The bitmap is a picture of dots at the print head's resolution, and the
+    // page is measured in millimetres. Nothing tied the two together: a driver
+    // at 300 dpi drew a 203-dot-per-inch drawing one pixel to one device pixel,
+    // and a receipt that should be 72 mm wide came out at 48. The driver is
+    // asked for the head's own resolution, and a driver that will not give it
+    // is a receipt of the wrong physical size, which is refused rather than
+    // printed at the wrong size.
+    printer.setResolution(profile.resolutionDpi);
+    if (printer.resolution() != profile.resolutionDpi) {
+        outcome.errorCode = QStringLiteral("printer-resolution-mismatch");
+        outcome.errorText = QStringLiteral(
+            "This printer's driver will not print at %1 dpi, so the receipt would come out at the "
+            "wrong size. Nothing was sent.")
+                                .arg(profile.resolutionDpi);
+        return outcome;
+    }
     printer.setPageSize(page);
     printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout::Millimeter);
     printer.setFullPage(true);
