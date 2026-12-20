@@ -26,6 +26,29 @@ The program prints its own version and the source it was built from on the Help
 and support page, so the file he is running can be told from a later one by the
 number on that page and by the name of the file.
 
+
+## The .deb (this is the one to install)
+
+- DAWAK-Linux-0.1.2-x86_64.deb
+- 20578558 bytes
+- version 0.1.2, built from source f2f7985
+- sha256 ae1619d07b54c6374e485bae64d196691d7db2e51b2c51672bd2ecba93310b64
+
+Install it, then start **DAWAK** from the applications menu, or type `dawak` in
+a terminal:
+
+    sudo apt install ./DAWAK-Linux-0.1.2-x86_64.deb
+
+`apt install` rather than `dpkg -i`, so the system libraries it needs are
+fetched in the same step. It carries its own Qt, so no Qt has to be installed,
+and it needs no FUSE, which is the usual reason an AppImage refuses to start on
+Ubuntu 22.04 and later.
+
+The shop's data is kept in the user's own folder (`~/.local/share/DAWAK`), not
+in the program's folder, so the program can live wherever the system puts it.
+
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.2-x86_64.deb
+
 ## Earlier builds, kept as they were published
 
 - 0.1.1: DAWAK-Linux-0.1.1-x86_64.AppImage, 26569208 bytes, built from 460648e
