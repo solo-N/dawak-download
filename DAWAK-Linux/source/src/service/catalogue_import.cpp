@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QHash>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QTextStream>
@@ -125,6 +126,16 @@ ImportStats importCatalogueCsv(const QString &path, QSqlDatabase &db, bool write
     }
 
     const QString importedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+    // The same id twice in one file: the first row is the medicine, and the
+    // second is a mistake in the export. Keeping the last one silently renamed
+    // a medicine and kept the first one's price.
+    QHash<QString, int> seenIds;
+    // A barcode belongs to one medicine. Two rows carrying it, or one row
+    // carrying a barcode the shop already has on another medicine, would leave
+    // the till unable to say which box was scanned.
+    QSqlQuery barcodeTaken(db);
+    barcodeTaken.prepare(QStringLiteral("SELECT catalogue_id FROM medicines"
+                                        " WHERE barcode = ? AND catalogue_id <> ? LIMIT 1"));
     int lineNumber = 1; // the header was line 1
     while (!in.atEnd()) {
         const QString line = in.readLine();
@@ -140,6 +151,19 @@ ImportStats importCatalogueCsv(const QString &path, QSqlDatabase &db, bool write
 
         const QString id = value(idAt);
         const QString nameAr = value(nameArAt);
+        if (!id.isEmpty() && seenIds.contains(id)) {
+            ++stats.rejected;
+            ++stats.rejectedDuplicateId;
+            if (stats.sampleRejections.size() < 5)
+                stats.sampleRejections
+                    << QStringLiteral("line %1: catalogue_id %2 is already on line %3")
+                           .arg(lineNumber)
+                           .arg(id)
+                           .arg(seenIds.value(id));
+            continue;
+        }
+        if (!id.isEmpty())
+            seenIds.insert(id, lineNumber);
         if (id.isEmpty()) {
             ++stats.rejected;
             ++stats.rejectedMissingId;
@@ -195,8 +219,25 @@ ImportStats importCatalogueCsv(const QString &path, QSqlDatabase &db, bool write
             ++stats.withoutPrice;
 
         const QString barcode = value(barcodeAt);
-        if (!barcode.isEmpty())
+        if (!barcode.isEmpty()) {
+            barcodeTaken.addBindValue(barcode);
+            barcodeTaken.addBindValue(id);
+            const bool taken = barcodeTaken.exec() && barcodeTaken.next();
+            const QString owner = taken ? barcodeTaken.value(0).toString() : QString();
+            barcodeTaken.finish();
+            if (taken) {
+                ++stats.rejected;
+                ++stats.rejectedBarcodeTaken;
+                if (stats.sampleRejections.size() < 5)
+                    stats.sampleRejections
+                        << QStringLiteral("line %1: barcode %2 already belongs to %3")
+                               .arg(lineNumber)
+                               .arg(barcode)
+                               .arg(owner);
+                continue;
+            }
             ++stats.withBarcode;
+        }
         const QString priceSource = value(sourceAt);
         if (priceSource == QLatin1String("seed"))
             ++stats.unverifiedPrices;

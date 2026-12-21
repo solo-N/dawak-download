@@ -1282,6 +1282,7 @@ bool openDatabase()
             " supplier_id TEXT NOT NULL,"
             " amount_piasters INTEGER NOT NULL,"
             " paid_at TEXT NOT NULL,"
+            " method TEXT NOT NULL DEFAULT 'cash',"
             " note TEXT NOT NULL DEFAULT '',"
             " staff_id TEXT NOT NULL DEFAULT '',"
             " staff_name TEXT NOT NULL DEFAULT '')"))) {
@@ -1311,6 +1312,117 @@ bool openDatabase()
     versionTwentyNine.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, "
                                           "applied_at) VALUES(29, '%1')")
                                .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
+    // Migration 30: how the shop paid the supplier.
+    //
+    // A payment to a supplier was one row with an amount, and the Finance totals
+    // read only purchase orders and expenses, so a payment was money that left
+    // the till without the day ever knowing: the drawer read short at closing by
+    // exactly what had been paid, which looks like a cashier with a hand in it.
+    // A payment now says how it was made, because cash leaves the drawer and a
+    // card or a bank transfer does not. Payments written before this column
+    // existed are cash: the screen only ever paid in cash, so that is what they
+    // were.
+    if (!columnExists(QStringLiteral("supplier_payments"), QStringLiteral("method"))) {
+        QSqlQuery alterMethod(db);
+        if (!alterMethod.exec(QStringLiteral("ALTER TABLE supplier_payments ADD COLUMN"
+                                             " method TEXT NOT NULL DEFAULT 'cash'"))) {
+            logLine(QStringLiteral("FATAL supplier_payments.method: %1")
+                        .arg(alterMethod.lastError().text()));
+            return false;
+        }
+    }
+    QSqlQuery versionThirty(db);
+    versionThirty.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, "
+                                      "applied_at) VALUES(30, '%1')")
+                           .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
+    // Migration 31: the day the money left for a purchase.
+    //
+    // The cash a shop paid for a purchase was counted against the day the order
+    // was received, so an order paid at the counter on Monday and delivered on
+    // Wednesday took the money out of Wednesday: Monday read long, Wednesday
+    // read short, and an order paid for and never delivered counted nowhere at
+    // all. The day the money left is now recorded on the order.
+    //
+    // Orders written before this column existed keep the day their money was
+    // already counted on - the day they were received, or the day they were
+    // written if they never were - so no figure the shop has already seen moves.
+    if (!columnExists(QStringLiteral("purchase_orders"), QStringLiteral("paid_at"))) {
+        QSqlQuery alterPaidAt(db);
+        if (!alterPaidAt.exec(QStringLiteral("ALTER TABLE purchase_orders ADD COLUMN"
+                                             " paid_at TEXT NOT NULL DEFAULT ''"))) {
+            logLine(QStringLiteral("FATAL purchase_orders.paid_at: %1")
+                        .arg(alterPaidAt.lastError().text()));
+            return false;
+        }
+        QSqlQuery backfillPaidAt(db);
+        if (!backfillPaidAt.exec(QStringLiteral(
+                "UPDATE purchase_orders SET paid_at = CASE WHEN received_at <> ''"
+                " THEN received_at ELSE created_at END"
+                " WHERE paid_piasters > 0 AND paid_at = ''"))) {
+            logLine(QStringLiteral("FATAL purchase_orders.paid_at backfill: %1")
+                        .arg(backfillPaidAt.lastError().text()));
+            return false;
+        }
+    }
+    QSqlQuery versionThirtyOne(db);
+    versionThirtyOne.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, "
+                                         "applied_at) VALUES(31, '%1')")
+                              .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
+    // Migration 32: the money a supplier hands back.
+    //
+    // Returning goods against an order that was paid in full leaves the shop
+    // owed money. Until now there was nowhere to say the money came back: the
+    // return lowered the debt and the drawer never saw the notes, so the close
+    // read short by exactly that amount with nothing to explain it.
+    {
+        QSqlQuery createRefunds(db);
+        if (!createRefunds.exec(QStringLiteral(
+                "CREATE TABLE IF NOT EXISTS supplier_refunds ("
+                " refund_id TEXT PRIMARY KEY, return_id TEXT NOT NULL DEFAULT '',"
+                " supplier_id TEXT NOT NULL, amount_piasters INTEGER NOT NULL,"
+                " method TEXT NOT NULL DEFAULT 'cash', refunded_day TEXT NOT NULL,"
+                " created_at TEXT NOT NULL, staff_id TEXT NOT NULL DEFAULT '',"
+                " staff_name TEXT NOT NULL DEFAULT '')"))) {
+            logLine(QStringLiteral("FATAL supplier_refunds table: %1")
+                        .arg(createRefunds.lastError().text()));
+            return false;
+        }
+        QSqlQuery refundIndex(db);
+        refundIndex.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_refunds_supplier"
+                                        " ON supplier_refunds(supplier_id)"));
+        QSqlQuery refundDayIndex(db);
+        refundDayIndex.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_refunds_day"
+                                           " ON supplier_refunds(refunded_day)"));
+    }
+    QSqlQuery versionThirtyTwo(db);
+    versionThirtyTwo.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, "
+                                         "applied_at) VALUES(32, '%1')")
+                              .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+
+    // Migration 33: a batch with no expiry is a batch with no expiry.
+    //
+    // Lots written before this stored an empty string where no date was given.
+    // An empty string sorts before every date, so those batches counted as
+    // expired in the alerts and failed the "is it still good" test that decides
+    // what is on hand: the same units were reported as expired and as not in
+    // stock. The empty strings become NULL, which is what every reader already
+    // understands.
+    {
+        QSqlQuery clearExpiry(db);
+        if (!clearExpiry.exec(QStringLiteral("UPDATE stock_lots SET expiry_date = NULL"
+                                             " WHERE expiry_date = ''"))) {
+            logLine(QStringLiteral("FATAL stock_lots expiry clear: %1")
+                        .arg(clearExpiry.lastError().text()));
+            return false;
+        }
+    }
+    QSqlQuery versionThirtyThree(db);
+    versionThirtyThree.exec(QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, "
+                                           "applied_at) VALUES(33, '%1')")
+                                .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
 
     // Migration 28: a receipt that has been printed, in the database.
     //
@@ -2059,6 +2171,17 @@ struct SupplierAccount
     int unpaid = 0;
     int returned = 0;
     int paid = 0;
+    // Orders received with a line that carries no price. Their total is not a
+    // total, so they are left out of what the shop owes and named apart: a
+    // debt that quietly leaves them out understates what the supplier is due.
+    int provisional = 0;
+    // Money a supplier handed back in cash for returned goods. It settles the
+    // credit the return created, so it is added back here; without it the shop
+    // looks owed money it has already taken back.
+    int refunded = 0;
+    // One arithmetic, so the list, the supplier's page, the balance and the
+    // close cannot each work the debt out a different way.
+    int balance() const { return opening + unpaid - returned - paid + refunded; }
     // False when any part of it could not be read. The figures beside it are
     // then not a balance, and nothing may print them as one.
     bool ok = true;
@@ -2084,6 +2207,8 @@ SupplierAccount supplierAccount(QSqlDatabase &db, const QString &supplierId, QSt
     qint64 unpaid = 0;
     qint64 returned = 0;
     qint64 paid = 0;
+    qint64 provisional = 0;
+    qint64 refunded = 0;
     account.ok =
         readAggregate(db,
                       QStringLiteral("SELECT COALESCE(SUM(total_piasters), 0)"
@@ -2092,9 +2217,19 @@ SupplierAccount supplierAccount(QSqlDatabase &db, const QString &supplierId, QSt
                       {supplierId}, &purchased, error, "supplier-purchases-failed")
         && readAggregate(db,
                          QStringLiteral("SELECT COALESCE(SUM(total_piasters - paid_piasters), 0)"
-                                        " FROM purchase_orders WHERE supplier_id = ?"
-                                        " AND status = 'received'"),
+                                        " FROM purchase_orders p WHERE p.supplier_id = ?"
+                                        " AND p.status = 'received'"
+                                        " AND NOT EXISTS (SELECT 1 FROM purchase_lines l"
+                                        "  WHERE l.purchase_id = p.purchase_id"
+                                        "  AND l.unit_cost_piasters IS NULL)"),
                          {supplierId}, &unpaid, error, "supplier-unpaid-failed")
+        && readAggregate(db,
+                         QStringLiteral("SELECT COUNT(*) FROM purchase_orders p"
+                                        " WHERE p.supplier_id = ? AND p.status = 'received'"
+                                        " AND EXISTS (SELECT 1 FROM purchase_lines l"
+                                        "  WHERE l.purchase_id = p.purchase_id"
+                                        "  AND l.unit_cost_piasters IS NULL)"),
+                         {supplierId}, &provisional, error, "supplier-provisional-failed")
         && readAggregate(db,
                          QStringLiteral("SELECT COALESCE(SUM(total_piasters), 0)"
                                         " FROM purchase_returns WHERE supplier_id = ?"
@@ -2103,13 +2238,19 @@ SupplierAccount supplierAccount(QSqlDatabase &db, const QString &supplierId, QSt
         && readAggregate(db,
                          QStringLiteral("SELECT COALESCE(SUM(amount_piasters), 0)"
                                         " FROM supplier_payments WHERE supplier_id = ?"),
-                         {supplierId}, &paid, error, "supplier-payments-failed");
+                         {supplierId}, &paid, error, "supplier-payments-failed")
+        && readAggregate(db,
+                         QStringLiteral("SELECT COALESCE(SUM(amount_piasters), 0)"
+                                        " FROM supplier_refunds WHERE supplier_id = ?"),
+                         {supplierId}, &refunded, error, "supplier-refunds-failed");
     if (!account.ok)
         return account;
     account.purchased = int(purchased);
     account.unpaid = int(unpaid);
     account.returned = int(returned);
     account.paid = int(paid);
+    account.provisional = int(provisional);
+    account.refunded = int(refunded);
     return account;
 }
 
@@ -2121,7 +2262,7 @@ int supplierOwed(QSqlDatabase &db, const QString &supplierId, QString *error)
             *error = QStringLiteral("supplier-read-failed");
         return 0;
     }
-    return account.opening + account.unpaid - account.returned - account.paid;
+    return account.balance();
 }
 
 QJsonObject saveSupplierPayment(QSqlDatabase &db, const QJsonObject &in, QString *error)
@@ -2158,6 +2299,20 @@ QJsonObject saveSupplierPayment(QSqlDatabase &db, const QJsonObject &in, QString
         *error = QStringLiteral("supplier-payment-too-much:%1:%2").arg(amount).arg(owed);
         return {};
     }
+    // How the money left. Cash comes out of the drawer and the day has to know
+    // it; a card, a wallet or a bank transfer is money the shop paid without a
+    // note passing over the counter, and counting that in the drawer figure
+    // would make the close read long by exactly that much. A caller that does
+    // not say is paying cash, which is the only way the screen paid before it
+    // asked.
+    QString method = in.value(QStringLiteral("method")).toString().trimmed().toLower();
+    if (method.isEmpty())
+        method = QStringLiteral("cash");
+    if (method != QStringLiteral("cash") && method != QStringLiteral("card")
+        && method != QStringLiteral("bank") && method != QStringLiteral("wallet")) {
+        *error = QStringLiteral("supplier-payment-bad-method:%1").arg(method);
+        return {};
+    }
     QString note = in.value(QStringLiteral("note")).toString().trimmed();
     if (note.isNull())
         note = QStringLiteral("");
@@ -2179,7 +2334,7 @@ QJsonObject saveSupplierPayment(QSqlDatabase &db, const QJsonObject &in, QString
     QSqlQuery insert(db);
     insert.prepare(QStringLiteral(
         "INSERT INTO supplier_payments (payment_id, supplier_id, amount_piasters, paid_at, note,"
-        " staff_id, staff_name) VALUES (?,?,?,?,?,?,?)"));
+        " staff_id, staff_name, method) VALUES (?,?,?,?,?,?,?,?)"));
     insert.addBindValue(paymentId);
     insert.addBindValue(supplierId);
     insert.addBindValue(amount);
@@ -2187,6 +2342,7 @@ QJsonObject saveSupplierPayment(QSqlDatabase &db, const QJsonObject &in, QString
     insert.addBindValue(note);
     insert.addBindValue(staffId);
     insert.addBindValue(staffName);
+    insert.addBindValue(method);
     if (!insert.exec()) {
         *error = QStringLiteral("supplier-payment-failed:%1").arg(insert.lastError().text());
         return {};
@@ -2356,6 +2512,12 @@ QJsonObject purchaseDocument(QSqlDatabase &db, const QString &purchaseId)
     purchase.insert(QStringLiteral("paid_now"), query.value(5).toInt() > 0
                                                     && query.value(8).toInt()
                                                            >= query.value(5).toInt());
+    // The day the boxes were in the shop. A batch whose expiry had already gone
+    // by on that day arrived dead: it is on the shelf, it cannot be sold, and
+    // the order has to say so rather than looking like stock.
+    const QString arrivedDay = query.value(4).toString().isEmpty()
+                                   ? QDate::currentDate().toString(Qt::ISODate)
+                                   : query.value(4).toString().left(10);
     QSqlQuery lines(db);
     lines.prepare(QStringLiteral(
         "SELECT l.line_no, l.medicine_id, l.quantity, l.unit_cost_piasters, l.batch, l.expiry,"
@@ -2365,6 +2527,7 @@ QJsonObject purchaseDocument(QSqlDatabase &db, const QString &purchaseId)
     lines.addBindValue(purchaseId);
     QJsonArray lineArray;
     int units = 0;
+    int expiredLines = 0;
     if (lines.exec()) {
         while (lines.next()) {
             QJsonObject line;
@@ -2379,7 +2542,12 @@ QJsonObject purchaseDocument(QSqlDatabase &db, const QString &purchaseId)
             line.insert(QStringLiteral("line_total_piasters"),
                         lines.value(2).toInt() * lines.value(3).toInt());
             line.insert(QStringLiteral("batch"), lines.value(4).toString());
-            line.insert(QStringLiteral("expiry"), lines.value(5).toString());
+            const QString expiry = lines.value(5).toString();
+            line.insert(QStringLiteral("expiry"), expiry);
+            const bool expiredOnArrival = !expiry.isEmpty() && expiry < arrivedDay;
+            line.insert(QStringLiteral("expired_on_arrival"), expiredOnArrival);
+            if (expiredOnArrival)
+                ++expiredLines;
             line.insert(QStringLiteral("name_ar"), lines.value(6).toString());
             line.insert(QStringLiteral("name_en"), lines.value(7).toString());
             units += lines.value(2).toInt();
@@ -2389,6 +2557,7 @@ QJsonObject purchaseDocument(QSqlDatabase &db, const QString &purchaseId)
     purchase.insert(QStringLiteral("lines"), lineArray);
     purchase.insert(QStringLiteral("line_count"), lineArray.size());
     purchase.insert(QStringLiteral("unit_count"), units);
+    purchase.insert(QStringLiteral("expired_lines"), expiredLines);
     return purchase;
 }
 
@@ -2500,7 +2669,24 @@ QJsonObject savePurchase(QSqlDatabase &db, const QJsonObject &in, QString *error
     // Whether the money left the till when the order was written. Paid now is
     // the whole total paid at the counter; on account is nothing paid and the
     // supplier owed it.
+    // A line with no price makes the order's total not a total: it is the sum
+    // of the lines somebody has priced. The order is still worth saving - a
+    // delivery note arrives before the invoice, and the boxes are on the shelf
+    // either way - but nobody can pay a figure that leaves a line out, so it
+    // cannot be paid at the counter until every line has a price. The stock
+    // side carries it meanwhile; the debt side names it apart.
+    bool anyUnpriced = false;
+    for (const QJsonValue &value : lines) {
+        if (value.toObject().value(QStringLiteral("unit_cost_piasters")).isNull()) {
+            anyUnpriced = true;
+            break;
+        }
+    }
     const bool paidNow = in.value(QStringLiteral("paid_now")).toBool();
+    if (paidNow && anyUnpriced) {
+        *error = QStringLiteral("purchase-price-unknown");
+        return {};
+    }
     const int paid = paidNow ? total : 0;
     const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
     QString savedId = purchaseId;
@@ -2517,14 +2703,15 @@ QJsonObject savePurchase(QSqlDatabase &db, const QJsonObject &in, QString *error
         QSqlQuery insert(db);
         insert.prepare(QStringLiteral("INSERT INTO purchase_orders (purchase_id, supplier_id,"
                                       " status, created_at, received_at, total_piasters, note,"
-                                      " paid_piasters)"
-                                      " VALUES (?,?,'draft',?,'',?,?,?)"));
+                                      " paid_piasters, paid_at)"
+                                      " VALUES (?,?,'draft',?,'',?,?,?,?)"));
         insert.addBindValue(savedId);
         insert.addBindValue(supplierId);
         insert.addBindValue(now);
         insert.addBindValue(total);
         insert.addBindValue(note);
         insert.addBindValue(paid);
+        insert.addBindValue(paid > 0 ? now : QStringLiteral(""));
         if (!insert.exec()) {
             *error = QStringLiteral("insert-purchase:%1").arg(insert.lastError().text());
             db.rollback();
@@ -2549,12 +2736,14 @@ QJsonObject savePurchase(QSqlDatabase &db, const QJsonObject &in, QString *error
         }
         QSqlQuery update(db);
         update.prepare(QStringLiteral("UPDATE purchase_orders SET supplier_id = ?,"
-                                      " total_piasters = ?, paid_piasters = ?, note = ?"
+                                      " total_piasters = ?, paid_piasters = ?, note = ?,"
+                                      " paid_at = ?"
                                       " WHERE purchase_id = ?"));
         update.addBindValue(supplierId);
         update.addBindValue(total);
         update.addBindValue(paid);
         update.addBindValue(note);
+        update.addBindValue(paid > 0 ? now : QStringLiteral(""));
         update.addBindValue(purchaseId);
         if (!update.exec()) {
             *error = QStringLiteral("update-purchase:%1").arg(update.lastError().text());
@@ -2676,7 +2865,13 @@ QJsonObject receivePurchase(QSqlDatabase &db, const QString &purchaseId, QString
         lot.addBindValue(line.medicineId);
         lot.addBindValue(line.batch);
         lot.addBindValue(line.quantity);
-        lot.addBindValue(line.expiry);
+        // No date is no date. An empty string is not NULL, and every reader in
+        // the program asks "is there a date and is it past" - an empty string
+        // passed "there is a date" and failed "it is in the future", so a batch
+        // with no expiry was counted as expired and dropped out of what is on
+        // hand at the same time.
+        lot.addBindValue(line.expiry.isEmpty() ? QVariant(QVariant::String)
+                                               : QVariant(line.expiry));
         lot.addBindValue(now);
         lot.addBindValue(QString());
         // The batch keeps the price the order paid for it, and keeps nothing
@@ -2734,7 +2929,11 @@ QJsonArray findPurchases(QSqlDatabase &db, const QString &query, const QString &
         " p.total_piasters, p.paid_piasters,"
         " (SELECT COUNT(*) FROM purchase_lines l WHERE l.purchase_id = p.purchase_id),"
         " (SELECT COALESCE(SUM(l.quantity), 0) FROM purchase_lines l"
-        "  WHERE l.purchase_id = p.purchase_id)"
+        "  WHERE l.purchase_id = p.purchase_id),"
+        // A line nobody has priced makes the order's total not a total. The
+        // list has to say so rather than print a zero that reads as free goods.
+        " (SELECT COUNT(*) FROM purchase_lines l WHERE l.purchase_id = p.purchase_id"
+        "  AND l.unit_cost_piasters IS NULL)"
         " FROM purchase_orders p LEFT JOIN suppliers s ON s.supplier_id = p.supplier_id"
         " WHERE (? = '' OR s.name LIKE ? OR p.purchase_id LIKE ?)"
         "   AND (? = '' OR p.status = ?)"
@@ -2772,6 +2971,7 @@ QJsonArray findPurchases(QSqlDatabase &db, const QString &query, const QString &
                                                                >= rows.value(6).toInt());
         purchase.insert(QStringLiteral("line_count"), rows.value(8).toInt());
         purchase.insert(QStringLiteral("unit_count"), rows.value(9).toInt());
+        purchase.insert(QStringLiteral("unpriced_lines"), rows.value(10).toInt());
         out.append(purchase);
     }
     return out;
@@ -3187,6 +3387,17 @@ QJsonObject savePurchaseReturn(QSqlDatabase &db, const QJsonObject &in, QString 
     QString note = in.value(QStringLiteral("note")).toString().trimmed();
     if (note.isNull())
         note = QStringLiteral("");
+    // How the shop got its money back: on the account, or in its hand. Cash
+    // back settles the credit the return just created and puts the notes in
+    // the drawer, so it is recorded as money that came in.
+    QString refundMethod = in.value(QStringLiteral("refund_method")).toString().trimmed();
+    if (refundMethod.isEmpty())
+        refundMethod = QStringLiteral("account");
+    if (refundMethod != QLatin1String("account") && refundMethod != QLatin1String("cash")
+        && refundMethod != QLatin1String("bank") && refundMethod != QLatin1String("wallet")) {
+        *error = QStringLiteral("return-refund-method-unknown:%1").arg(refundMethod);
+        return {};
+    }
     QString staffId = in.value(QStringLiteral("staff_id")).toString();
     QString staffName = in.value(QStringLiteral("staff_name")).toString().trimmed();
     if (staffId.isNull())
@@ -3275,6 +3486,35 @@ QJsonObject savePurchaseReturn(QSqlDatabase &db, const QJsonObject &in, QString 
         db.rollback();
         return {};
     }
+    if (refundMethod != QLatin1String("account")) {
+        // A refund of a value nobody knows cannot be paid: the shop would be
+        // handing over a figure it made up.
+        if (!costRecorded || total <= 0) {
+            *error = QStringLiteral("return-refund-unknown-value:%1").arg(returnId);
+            db.rollback();
+            return {};
+        }
+        QSqlQuery refund(db);
+        refund.prepare(QStringLiteral(
+            "INSERT INTO supplier_refunds (refund_id, return_id, supplier_id,"
+            " amount_piasters, method, refunded_day, created_at, staff_id, staff_name)"
+            " VALUES (?,?,?,?,?,?,?,?,?)"));
+        refund.addBindValue(QStringLiteral("ref-%1").arg(
+            QUuid::createUuid().toString(QUuid::Id128).left(16)));
+        refund.addBindValue(returnId);
+        refund.addBindValue(supplierId);
+        refund.addBindValue(total);
+        refund.addBindValue(refundMethod);
+        refund.addBindValue(now.left(10));
+        refund.addBindValue(now);
+        refund.addBindValue(staffId);
+        refund.addBindValue(staffName);
+        if (!refund.exec()) {
+            *error = QStringLiteral("return-refund-failed:%1").arg(refund.lastError().text());
+            db.rollback();
+            return {};
+        }
+    }
     if (!db.commit()) {
         *error = QStringLiteral("return-commit-failed:%1").arg(db.lastError().text());
         db.rollback();
@@ -3340,6 +3580,11 @@ QJsonObject dayCloseFigures(QSqlDatabase &db, const QString &day, QString *error
     const int dayIn = summary.value(QStringLiteral("today_cash_piasters")).toInt()
                       - summary.value(QStringLiteral("today_cash_refunded_piasters")).toInt();
     const int dayOut = summary.value(QStringLiteral("today_out_piasters")).toInt();
+    // Cash a supplier handed back came into the drawer, so the close expects it
+    // there. Left out, the drawer came up short by the refund with nothing on
+    // the page to explain it.
+    const int supplierRefundIn =
+        summary.value(QStringLiteral("today_supplier_refund_piasters")).toInt();
     out.insert(QStringLiteral("day_card_piasters"),
                summary.value(QStringLiteral("today_card_piasters")).toInt()
                    - summary.value(QStringLiteral("today_card_refunded_piasters")).toInt());
@@ -3348,7 +3593,7 @@ QJsonObject dayCloseFigures(QSqlDatabase &db, const QString &day, QString *error
     int expected = 0;
     if (havePrevious) {
         start = previous.value(QStringLiteral("counted_cash_piasters")).toInt();
-        expected = start + dayIn - dayOut;
+        expected = start + dayIn + supplierRefundIn - dayOut;
         out.insert(QStringLiteral("starts_from"), QStringLiteral("previous-close"));
         out.insert(QStringLiteral("previous"), previous);
     } else {
@@ -3359,8 +3604,12 @@ QJsonObject dayCloseFigures(QSqlDatabase &db, const QString &day, QString *error
                                 - summary.value(QStringLiteral("running_cash_refunded_piasters"))
                                       .toInt();
         const int runningOut = summary.value(QStringLiteral("running_out_piasters")).toInt();
+        // The running refunds are part of the drawer too: the same money, on
+        // the other side of it.
+        const int runningRefundIn =
+            summary.value(QStringLiteral("running_supplier_refund_piasters")).toInt();
         start = openingCash;
-        expected = openingCash + runningCash - runningOut;
+        expected = openingCash + runningCash + runningRefundIn - runningOut;
         out.insert(QStringLiteral("starts_from"),
                    openingCash > 0 ? QStringLiteral("opening-cash")
                                    : QStringLiteral("first-sale"));
@@ -3402,6 +3651,12 @@ QJsonObject financeSummary(QSqlDatabase &db, const QString &day, QString *error)
         // cash leaving the drawer.
         qint64 cashRefunded = 0;
         qint64 cardRefunded = 0;
+        // What the shop paid a supplier out of the drawer, apart from the
+        // purchase orders it settled.
+        qint64 supplierCash = 0;
+        // Money a supplier handed back over the counter. It goes the other way
+        // from supplierCash: the drawer ends the day heavier by it.
+        qint64 supplierRefund = 0;
     };
 
     auto readFigures = [&db](const QString &from, const QString &to, Figures *figures,
@@ -3420,18 +3675,39 @@ QJsonObject financeSummary(QSqlDatabase &db, const QString &day, QString *error)
                                             " FROM sale_returns"
                                             " WHERE posted_day >= ? AND posted_day <= ?"),
                              {from, to}, &figures->returns, error, "returns-read-failed")
-            // A purchase costs money on the day it was received, not the day
-            // the order was written: until it arrives there is nothing to pay.
+            // A purchase costs the shop money on the day the money left, not
+            // the day the boxes arrived: an order paid at the counter on Monday
+            // and delivered on Wednesday took the cash out of Wednesday, and an
+            // order paid for and never delivered counted nowhere at all.
             && readAggregate(db,
                              QStringLiteral("SELECT COALESCE(SUM(paid_piasters), 0)"
-                                            " FROM purchase_orders WHERE status = 'received'"
-                                            " AND substr(received_at, 1, 10) >= ?"
-                                            " AND substr(received_at, 1, 10) <= ?"),
+                                            " FROM purchase_orders WHERE paid_at <> ''"
+                                            " AND substr(paid_at, 1, 10) >= ?"
+                                            " AND substr(paid_at, 1, 10) <= ?"),
                              {from, to}, &figures->purchases, error, "purchases-read-failed")
             && readAggregate(db,
                              QStringLiteral("SELECT COALESCE(SUM(amount_piasters), 0) FROM expenses"
                                             " WHERE spent_day >= ? AND spent_day <= ?"),
                              {from, to}, &figures->expenses, error, "expenses-read-failed")
+            // Money paid to a supplier in cash left the drawer, and the day's
+            // money out is where the drawer learns it. A card, wallet or bank
+            // payment to a supplier is money the shop paid without a note
+            // passing over the counter: it is reported with the rest of the
+            // money that never touched the drawer, and it is not subtracted
+            // from cash the shop still has.
+            && readAggregate(db,
+                             QStringLiteral("SELECT COALESCE(SUM(amount_piasters), 0)"
+                                            " FROM supplier_payments WHERE method = 'cash'"
+                                            " AND substr(paid_at, 1, 10) >= ?"
+                                            " AND substr(paid_at, 1, 10) <= ?"),
+                             {from, to}, &figures->supplierCash, error,
+                             "supplier-payments-read-failed")
+            && readAggregate(db,
+                             QStringLiteral("SELECT COALESCE(SUM(amount_piasters), 0)"
+                                            " FROM supplier_refunds WHERE method = 'cash'"
+                                            " AND refunded_day >= ? AND refunded_day <= ?"),
+                             {from, to}, &figures->supplierRefund, error,
+                             "supplier-refunds-read-failed")
             && readAggregate(db,
                              QStringLiteral("SELECT COALESCE(SUM(p.amount_piasters), 0)"
                                             " FROM sale_payments p JOIN sales s"
@@ -3492,8 +3768,11 @@ QJsonObject financeSummary(QSqlDatabase &db, const QString &day, QString *error)
         into->insert(prefix + QStringLiteral("_returns_piasters"), double(figures.returns));
         into->insert(prefix + QStringLiteral("_purchases_piasters"), double(figures.purchases));
         into->insert(prefix + QStringLiteral("_expenses_piasters"), double(figures.expenses));
+        into->insert(prefix + QStringLiteral("_supplier_paid_piasters"), double(figures.supplierCash));
+        into->insert(prefix + QStringLiteral("_supplier_refund_piasters"),
+                     double(figures.supplierRefund));
         const qint64 in = figures.sales - figures.voids - figures.returns;
-        const qint64 out = figures.purchases + figures.expenses;
+        const qint64 out = figures.purchases + figures.expenses + figures.supplierCash;
         into->insert(prefix + QStringLiteral("_in_piasters"), double(in));
         into->insert(prefix + QStringLiteral("_out_piasters"), double(out));
         into->insert(prefix + QStringLiteral("_net_piasters"), double(in - out));
@@ -3528,9 +3807,14 @@ QJsonObject financeSummary(QSqlDatabase &db, const QString &day, QString *error)
         return {};
     summary.insert(QStringLiteral("opening_cash_piasters"), double(openingCash));
     const qint64 cashInDrawer = running.cashSales - running.cashRefunded;
+    // What the shop paid a supplier in cash left the drawer too. Leaving it out
+    // here made this figure and the close's expected drawer disagree by exactly
+    // that money, on the same page, with nothing to explain the difference.
     summary.insert(QStringLiteral("cash_box_piasters"), double(openingCash + cashInDrawer
                                                                - running.purchases
-                                                               - running.expenses));
+                                                               - running.expenses
+                                                               - running.supplierCash
+                                                               + running.supplierRefund));
     summary.insert(QStringLiteral("has_opening_cash"), openingCash > 0);
 
     // What the sold units cost the shop: the price on the batch each unit came
@@ -4805,10 +5089,14 @@ QJsonObject supplierDocument(QSqlDatabase &db, const QString &supplierId)
         QString accountError;
         const SupplierAccount account = supplierAccount(db, supplierId, &accountError);
         if (account.ok) {
-            supplier.insert(QStringLiteral("owed_piasters"),
-                            account.opening + account.unpaid - account.returned - account.paid);
+            supplier.insert(QStringLiteral("owed_piasters"), account.balance());
             supplier.insert(QStringLiteral("returned_piasters"), account.returned);
             supplier.insert(QStringLiteral("paid_since_piasters"), account.paid);
+            supplier.insert(QStringLiteral("refunded_piasters"), account.refunded);
+            // Orders received with a line nobody has priced. Their total is not
+            // a total, so they are outside the figure above; the page names
+            // them rather than letting the debt look settled.
+            supplier.insert(QStringLiteral("provisional_orders"), account.provisional);
         } else {
             // Not zero: nothing. The page says the balance could not be read
             // rather than telling him a supplier is square when nobody knows.
@@ -4962,8 +5250,8 @@ QJsonArray findSuppliers(QSqlDatabase &db, const QString &query, int limit, QStr
         QString accountError;
         const SupplierAccount account = supplierAccount(db, rows.value(0).toString(), &accountError);
         if (account.ok) {
-            supplier.insert(QStringLiteral("owed_piasters"),
-                            account.opening + account.unpaid - account.returned - account.paid);
+            supplier.insert(QStringLiteral("owed_piasters"), account.balance());
+            supplier.insert(QStringLiteral("provisional_orders"), account.provisional);
         } else {
             supplier.insert(QStringLiteral("owed_piasters"), QJsonValue());
             supplier.insert(QStringLiteral("balance_error"), accountError);
@@ -5864,7 +6152,7 @@ QJsonObject receiveStock(QSqlDatabase &db, const QString &medicineId, int quanti
     insert.addBindValue(medicineId);
     insert.addBindValue(batch);
     insert.addBindValue(quantity);
-    insert.addBindValue(expiry);
+    insert.addBindValue(expiry.isEmpty() ? QVariant(QVariant::String) : QVariant(expiry));
     insert.addBindValue(now.toString(Qt::ISODate));
     insert.addBindValue(note);
     if (!insert.exec()) {
@@ -7039,6 +7327,11 @@ private:
             reply.insert(QStringLiteral("inactive"), stats.rejectedInactive);
             reply.insert(QStringLiteral("imported"), stats.imported);
             reply.insert(QStringLiteral("with_barcode"), stats.withBarcode);
+            // Named apart from the other rejections: a duplicated line or a
+            // barcode the shop already has is a fault in the file that a
+            // pharmacist can fix, not a row he has to retype.
+            reply.insert(QStringLiteral("duplicate_ids"), stats.rejectedDuplicateId);
+            reply.insert(QStringLiteral("barcode_taken"), stats.rejectedBarcodeTaken);
             reply.insert(QStringLiteral("elapsed_ms"), static_cast<int>(stats.elapsedMs));
             logLine(QStringLiteral("catalogue %1: %2 rows, %3 new, %4 already there, %5 without a "
                                    "price, %6 rejected")
@@ -8410,6 +8703,7 @@ private:
             QVector<QJsonObject> owingList;
             QStringList unreadable;
             int total = 0;
+            int creditTotal = 0;
             QSqlQuery rows(db);
             if (rows.exec(QStringLiteral("SELECT supplier_id, name, phone FROM suppliers"
                                          " ORDER BY name COLLATE NOCASE"))) {
@@ -8423,9 +8717,13 @@ private:
                         unreadable.append(supplierId);
                         continue;
                     }
-                    const int owed =
-                        account.opening + account.unpaid - account.returned - account.paid;
-                    if (owed <= 0)
+                    const int owed = account.balance();
+                    // A supplier can end up owing the shop: a paid order that was
+                    // partly returned leaves a credit. It is not a debt of zero,
+                    // so it stays in the list and is named as a credit, and the
+                    // totals keep the two directions apart instead of netting a
+                    // credit off another supplier's debt.
+                    if (owed == 0)
                         continue;
                     QJsonObject supplier;
                     supplier.insert(QStringLiteral("supplier_id"), supplierId);
@@ -8436,8 +8734,18 @@ private:
                     supplier.insert(QStringLiteral("returned_piasters"), account.returned);
                     supplier.insert(QStringLiteral("paid_since_piasters"), account.paid);
                     supplier.insert(QStringLiteral("owed_piasters"), owed);
+                    supplier.insert(QStringLiteral("credit_piasters"),
+                                    owed < 0 ? -owed : 0);
+                    // Orders received with a line nobody has priced: their
+                    // total is not a total, so they are left out of the figure
+                    // above and named here, where the shop can see them.
+                    supplier.insert(QStringLiteral("provisional_orders"),
+                                    account.provisional);
                     owingList.append(supplier);
-                    total += owed;
+                    if (owed > 0)
+                        total += owed;
+                    else
+                        creditTotal += -owed;
                 }
             }
             // Biggest first: the shop pays the one that matters most.
@@ -8453,6 +8761,9 @@ private:
             reply.insert(QStringLiteral("status"), QStringLiteral("ok"));
             reply.insert(QStringLiteral("suppliers"), owing);
             reply.insert(QStringLiteral("total_piasters"), total);
+            // What the suppliers owe the shop, kept apart from what the shop
+            // owes them: a net figure would let one hide the other.
+            reply.insert(QStringLiteral("total_credit_piasters"), creditTotal);
             if (!unreadable.isEmpty()) {
                 // The total is short by these, and it says so rather than
                 // looking like the whole answer.

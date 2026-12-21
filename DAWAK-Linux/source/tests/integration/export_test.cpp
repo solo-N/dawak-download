@@ -284,7 +284,60 @@ int main(int argc, char *argv[])
           "a day that is not a date is refused",
           nonsense.value(QStringLiteral("reason")).toString());
 
-    service.terminate();
+        // --- the medicine list --------------------------------------------------
+    // A duplicated line in the file and a barcode the shop already has are
+    // faults in the export, not rows to retype. Before this the later duplicate
+    // silently renamed the medicine and kept the first one's price, and a
+    // second medicine could take a barcode the shop already had, so a scan at
+    // the till could sell the wrong box.
+    {
+        QJsonObject seeded;
+        seeded.insert(QStringLiteral("name_ar"), QStringLiteral("باراسيتامول 500"));
+        seeded.insert(QStringLiteral("name_en"), QStringLiteral("Paracetamol 500"));
+        seeded.insert(QStringLiteral("price_piasters"), 4500);
+        seeded.insert(QStringLiteral("barcode"), QStringLiteral("6221000000011"));
+        const QJsonObject written =
+            exchange(dataDir, token, QStringLiteral("medicine_save"), seeded, &error);
+        check(written.value(QStringLiteral("status")).toString() == QLatin1String("ok"),
+              "a medicine with a barcode is in the catalogue", error);
+
+        const QString listPath = QDir(workDir).filePath(QStringLiteral("medicines.csv"));
+        QFile list(listPath);
+        check(list.open(QIODevice::WriteOnly | QIODevice::Text), "the list is written", listPath);
+        QTextStream out(&list);
+        out.setCodec("UTF-8");
+        out << "catalogue_id,name_ar,name_en,price_piasters,barcode,is_active\n";
+        out << "NEW-1,أموكسيسيلين 250,Amoxicillin 250,6000,6221000000028,1\n";
+        out << "NEW-1,مكرر,Dup,500,,1\n";
+        out << "NEW-2,باراسيتامول 500,Paracetamol 500,9900,6221000000011,1\n";
+        out << "NEW-3,دواء ثالث,Third,1200,,1\n";
+        list.close();
+
+        QJsonObject listExtra;
+        listExtra.insert(QStringLiteral("path"), listPath);
+        const QJsonObject previewed =
+            exchange(dataDir, token, QStringLiteral("catalogue_preview"), listExtra, &error);
+        check(previewed.value(QStringLiteral("duplicate_ids")).toInt() == 1,
+              "a line repeating a medicine is counted apart",
+              QString::number(previewed.value(QStringLiteral("duplicate_ids")).toInt()));
+        check(previewed.value(QStringLiteral("barcode_taken")).toInt() == 1,
+              "so is a barcode another medicine already has",
+              QString::number(previewed.value(QStringLiteral("barcode_taken")).toInt()));
+
+        const QJsonObject imported =
+            exchange(dataDir, token, QStringLiteral("catalogue_import"), listExtra, &error);
+        check(imported.value(QStringLiteral("imported")).toInt() == 2,
+              "two rows land and the two faults are left out",
+              QString::number(imported.value(QStringLiteral("imported")).toInt()));
+        check(imported.value(QStringLiteral("new")).toInt()
+                  == previewed.value(QStringLiteral("new")).toInt(),
+              "and the preview promised exactly what the import did",
+              QStringLiteral("preview %1, import %2")
+                  .arg(previewed.value(QStringLiteral("new")).toInt())
+                  .arg(imported.value(QStringLiteral("new")).toInt()));
+    }
+
+service.terminate();
     service.waitForFinished(5000);
 
     if (g_failures == 0)

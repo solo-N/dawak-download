@@ -2,50 +2,83 @@
 
 The pharmacy program for a Linux desktop. One file: download it, make it runnable, start it.
 
-## Latest: 0.1.4
+## Latest: 0.1.5
 
 Install the .deb. It is the one that works on a machine where the AppImage will
 not start, and it carries its own Qt so nothing else has to be installed.
 
-- DAWAK-Linux-0.1.4-x86_64.deb
-- 20605560 bytes
-- version 0.1.4, built from source 1b4a692
-- sha256 6808fe11965418c8035f9510b85218120983c328e1c3a1d9cf96cdfd47839b85
+- DAWAK-Linux-0.1.5-x86_64.deb
+- 20618986 bytes
+- version 0.1.5, built from source c44910b
+- sha256 db2e99b1b6b8f5e82fc24ea7087a6a7ec756e9470581831e0daf82e357aa6a00
 - needs a 64-bit x86 Linux with glibc 2.34 or newer (Ubuntu 22.04 or newer,
   Debian 12 or newer, Fedora 35 or newer) and a desktop session
 
-    sudo apt install ./DAWAK-Linux-0.1.4-x86_64.deb
+    sudo apt install ./DAWAK-Linux-0.1.5-x86_64.deb
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.4-x86_64.deb
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.5-x86_64.deb
 
 The AppImage is the same program in one file:
 
-- DAWAK-Linux-0.1.4-x86_64.AppImage
-- 26819064 bytes
-- sha256 be74be922e66f9f4a4f88de1ed3ab259c194d22c83da627bce7a1b612923ce9e
-- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.4-x86_64.AppImage --appimage-extract-and-run
+- DAWAK-Linux-0.1.5-x86_64.AppImage
+- 26835448 bytes
+- sha256 d505aa45995805899646260d3b89da6491769f00e554f49a7606d8c936d90b02
+- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.5-x86_64.AppImage --appimage-extract-and-run
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.4-x86_64.AppImage
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.5-x86_64.AppImage
 
-What 0.1.4 is: the program now asks about data it did not create, and says
-where the day stands.
+What 0.1.5 is: the money and the stock stop telling a shop something that is
+not true.
 
-- An earlier shop folder. If a `dawak` folder sits beside the program, the
-  program asks once, on screen and in both languages, naming the full path,
-  whether to open the shop in it. Answering no leaves that folder exactly as it
-  was. The question is remembered, and the Help page has a line that brings it
-  back, so the answer can be changed later.
-- Where the data lives. The AppImage no longer forces a data folder of its own.
-  Unless `DAWAK_DATA_DIR` is set, the program keeps the shop in the user's own
-  folder (`~/.local/share/DAWAK`), the same place the .deb has always used, so
-  the two files open the same shop.
-- A closed day says so. Once the day has been closed on the Finance page, the
-  money cards carry the day-closed marker beside their figures, so a closed day
-  cannot be read as an open one.
-- A medicine that was saved says so, in words, before the form closes.
-- A shop whose data cannot be opened is told why on a screen, in both languages,
-  with the path and the reason, instead of the program stopping with a black
-  window.
+**Money out of the drawer.** Cash paid to a supplier now reaches the day's
+money out and the expected drawer; a card, wallet or bank payment to a supplier
+does not, because it never touched the till. A purchase counts as money out on
+the day it was paid, not the day the boxes arrived, and an order paid at the
+counter and never delivered still counts.
+
+**An order with a line nobody has priced.** Its total is not a total, so it
+saves as provisional: the boxes enter the stock with their quantity, batch and
+expiry and no cost, "paid now" is refused while any line is unpriced, the
+supplier's balance names those orders apart instead of netting them, and the
+day's money out never includes them. The purchase list says "not priced" where
+it used to print 0.00, and the order's page says the total is not known.
+
+**A supplier who owes the shop.** Returning goods against an order that was
+paid in full leaves a credit. It used to make the balance negative and drop the
+supplier off the balance page entirely. It now shows as a credit, in minus and
+in words, and the credit is totalled apart from what the shop owes so it cannot
+net itself off another supplier's debt.
+
+**Money a supplier hands back.** A return now says how it was settled: on the
+account, or cash, bank or wallet back. Cash back is counted into the drawer, in
+the day's figures, the cash box and the close's expected figure, so the close
+reconciles instead of coming up short by the refund with nothing to explain it.
+
+**Stock that arrived already expired.** A supplier does deliver short-dated
+stock, so the batch is taken in and the program says plainly that it is on the
+shelf and cannot be sold: the expiry is red on the line, the order's page says
+it in a sentence, and the new-order form warns as soon as a past date is typed.
+
+**Stock with no expiry at all.** An empty date was stored as an empty text,
+which sorted before every real date: those units were counted as expired and
+left out of the stock at the same time. A batch with no date is a batch with no
+date now, and an existing shop's figures correct themselves the first time the
+program starts.
+
+**The medicine list.** A line repeating a medicine from an earlier line, or a
+barcode another medicine already has, is refused and counted apart instead of
+being written. A duplicated line used to replace a medicine's name while
+keeping someone else's price, and a shared barcode is a scan at the till that
+can sell the wrong box.
+
+**A closed day.** The three money cards and the close row no longer show two
+different expected figures without saying which is which: the close keeps its
+own signed-off expected and counted figures with its date, the live figure is
+marked as recomputed now, and where they differ a sentence says the difference
+is a change in how the program counts, not money that moved.
+
+**The reports page** says when its figures were last read, and keeps saying it
+while it is showing figures it could not refresh.
 
 **Printing needs the Windows build.** A thermal printer in the shop is reached
 through Windows: its driver, or the Windows print queue. This Linux file shows
@@ -80,6 +113,7 @@ and installing a newer version leaves the shop's data where it is.
 
 ## Earlier builds, kept as they were published
 
+- 0.1.4: DAWAK-Linux-0.1.4-x86_64.deb (20605560 bytes, sha256 6808fe11965418c8035f9510b85218120983c328e1c3a1d9cf96cdfd47839b85) and DAWAK-Linux-0.1.4-x86_64.AppImage (26819064 bytes, sha256 be74be922e66f9f4a4f88de1ed3ab259c194d22c83da627bce7a1b612923ce9e), built from 1b4a692
 - 0.1.3: DAWAK-Linux-0.1.3-x86_64.deb (20598550 bytes, sha256 749604c28afc67a7f9253fb6ce82e27e45bf626661bc3736f784d506890a5f65) and DAWAK-Linux-0.1.3-x86_64.AppImage (26802680 bytes, sha256 d6433db5d5913da96cf19a423ffe1016d2dafb8633d54ea09f1b9304b61cee68), built from d223483
 - 0.1.2: DAWAK-Linux-0.1.2-x86_64.deb (20578558 bytes, sha256 ae1619d07b54c6374e485bae64d196691d7db2e51b2c51672bd2ecba93310b64) and DAWAK-Linux-0.1.2-x86_64.AppImage (26769912 bytes, sha256 78baacf815cedf070e79f9b2f33d71396a1e1e4ec85448409eb7159e6d2a1180), built from f2f7985
 - 0.1.1: DAWAK-Linux-0.1.1-x86_64.AppImage, 26569208 bytes, built from 460648e

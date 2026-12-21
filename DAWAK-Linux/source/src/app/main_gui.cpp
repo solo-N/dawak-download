@@ -11691,8 +11691,28 @@ QWidget *buildProducts(const QFont &heading, const QFont &body, const QFont &sma
                              S("سعرها في الملف يختلف عن سعرك",
                                "Their price in the file differs from yours"),
                              preview.value(QStringLiteral("price_changes")).toInt()));
-                         dl->addWidget(line(S("صفوف لا تُقرأ", "Rows that cannot be read"),
-                                            preview.value(QStringLiteral("rejected")).toInt()));
+                         // A duplicated line and a barcode the shop already has
+                         // are faults in the file, not rows to retype: named
+                         // here so they can be fixed in the export and the file
+                         // loaded again. They are taken out of the unreadable
+                         // count first, so the numbers add up to the rows in the
+                         // file instead of reading as more faults than rows.
+                         const int duplicates =
+                             preview.value(QStringLiteral("duplicate_ids")).toInt();
+                         const int barcodes =
+                             preview.value(QStringLiteral("barcode_taken")).toInt();
+                         const int unreadable =
+                             qMax(0, preview.value(QStringLiteral("rejected")).toInt() - duplicates
+                                         - barcodes);
+                         dl->addWidget(line(S("صفوف لا تُقرأ لسبب آخر",
+                                              "Rows that cannot be read for another reason"),
+                                            unreadable));
+                         dl->addWidget(line(S("صفوف تكرّر دواءً في سطر سابق",
+                                              "Rows repeating a medicine from an earlier line"),
+                                            duplicates));
+                         dl->addWidget(line(S("باركود مسجّل لدواء آخر",
+                                              "Barcodes already on another medicine"),
+                                            barcodes));
                          // A retired medicine is left out of his catalogue, and a
                          // file with a thousand retired rows must not look like a
                          // file with a thousand holes in it.
@@ -11910,18 +11930,21 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
     layout->addLayout(searchRow);
     alignFieldForLanguage(search);
 
-    auto *results = new QTableWidget(0, 4);
+    auto *results = new QTableWidget(0, 5);
     results->setFont(body);
+    // The owed figure leaves out any order with a line nobody has priced, so
+    // the count of those orders sits beside it: a debt that is short because
+    // nobody has priced it yet must not read as a debt that is settled.
     results->setHorizontalHeaderLabels(
         {S("المورد", "Supplier"), S("الهاتف", "Phone"), S("الشروط", "Terms"),
-         S("المستحق", "Owed")});
-    results->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    results->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-    results->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
-    results->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
-    results->setColumnWidth(1, 140);
-    results->setColumnWidth(2, 130);
-    results->setColumnWidth(3, 140);
+         S("المستحق", "Owed"), S("بلا سعر", "Unpriced")});
+    for (int column = 0; column < 5; ++column)
+        results->horizontalHeader()->setSectionResizeMode(
+            column, column == 0 ? QHeaderView::Stretch : QHeaderView::Fixed);
+    results->setColumnWidth(1, 130);
+    results->setColumnWidth(2, 120);
+    results->setColumnWidth(3, 130);
+    results->setColumnWidth(4, 100);
     results->verticalHeader()->setVisible(false);
     results->verticalHeader()->setDefaultSectionSize(34);
     results->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -11944,6 +11967,21 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
         small, kMuted);
     layout->addWidget(emptyList);
     layout->addWidget(results, 1);
+    auto *unpricedNote = makeLabel(
+        S("أوامر فيها بند بلا سعر لا تدخل في المستحق: بند بلا سعر ليس صفرًا.",
+          "Orders with a line that has no price are not in what is owed: a line with no "
+          "price is not a zero."),
+        small, kMuted);
+    unpricedNote->setWordWrap(true);
+    unpricedNote->setVisible(false);
+    layout->addWidget(unpricedNote);
+    auto *creditNote = makeLabel(
+        S("المورد الذي يظهر رصيده بالسالب دائن لنا: هذا مال لنا عنده، لا دين عليه.",
+          "A supplier shown with a minus owes the shop: that is money to collect, not a debt."),
+        small, kMuted);
+    creditNote->setWordWrap(true);
+    creditNote->setVisible(false);
+    layout->addWidget(creditNote);
 
     auto *panel = new QWidget;
     styleBox(panel, QStringLiteral("background: %1; border: 1px solid %2; border-radius: 6px;")
@@ -12047,6 +12085,16 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
         payAmount->setMinimumWidth(qMax(140, qMin(230, needed)));
         payAmount->setMaximumWidth(qMax(140, qMin(230, needed)));
     }
+    auto *payMethod = new QComboBox;
+    payMethod->setFont(body);
+    payMethod->setMinimumHeight(32);
+    payMethod->setCursor(Qt::PointingHandCursor);
+    // How the money left, because the day's drawer depends on it: cash comes
+    // out of the till, a card, a wallet or a bank transfer does not.
+    payMethod->addItem(S("نقدًا", "Cash"), QStringLiteral("cash"));
+    payMethod->addItem(S("بطاقة", "Card"), QStringLiteral("card"));
+    payMethod->addItem(S("تحويل بنكي", "Bank transfer"), QStringLiteral("bank"));
+    payMethod->addItem(S("محفظة", "Wallet"), QStringLiteral("wallet"));
     auto *payButton = new QPushButton(S("سجّل دفعة للمورد", "Record a payment to the supplier"));
     payButton->setFont(body);
     payButton->setCursor(Qt::PointingHandCursor);
@@ -12059,6 +12107,7 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
             .arg(kInk.name(), kPaper.name()));
     payButton->setEnabled(false);
     payLayout->addWidget(payAmount, 0);
+    payLayout->addWidget(payMethod, 0);
     payLayout->addWidget(payButton, 0);
     payLayout->addStretch(1);
     panelLayout->addWidget(payRow);
@@ -12098,7 +12147,8 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
         payAmount->clear();
         payButton->setEnabled(owed > 0);
         const QString owedText =
-            moneyText(owed) + S(" ج.م مستحقة", " EGP owed");
+            owed < 0 ? moneyText(-owed) + S(" ج.م لنا عنده", " EGP owed to the shop")
+                     : moneyText(owed) + S(" ج.م مستحقة", " EGP owed");
         const QString purchasesText =
             purchases == 0
                 ? S("لم يُستلم منه شراء بعد.", "Nothing has been received from them yet.")
@@ -12125,9 +12175,34 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
             panelOwed->setText(S("أوامر على الحساب %1%2، بلا رصيد افتتاحي.",
                                  "Orders on account %1%2, with no opening balance.")
                                    .arg(moneyText(unpaidPiasters), money));
+        else if (owed < 0)
+            // A paid order that was partly returned leaves the supplier owing
+            // the shop. Saying "nothing owed" here would lose that money.
+            panelOwed->setText(S("رصيد دائن لنا %1%2: مرتجع على أمر دُفع بالكامل، لا دين عليه.",
+                                 "In credit to the shop %1%2: a return on an order that was "
+                                 "paid in full, and nothing owed to them.")
+                                   .arg(moneyText(-owed), currencyWord()));
         else
             panelOwed->setText(S("لا شيء مستحق: كل أمر مستلم دُفع عند وصوله.",
                                  "Nothing owed: every order received was paid when it arrived."));
+        // An order with a line nobody has priced is outside the figure above,
+        // and the page says so in words: a debt that is short because a price
+        // is missing must not read as a debt that is settled.
+        const int provisional = supplier.value(QStringLiteral("provisional_orders")).toInt();
+        if (provisional > 0) {
+            const QString apart =
+                g_lang == Lang::Arabic
+                    ? dawak::shared::arabicCount(provisional, "أمر واحد بلا سعر",
+                                                 "أمران بلا سعر", "أوامر بلا سعر",
+                                                 "أمرًا بلا سعر")
+                    : dawak::shared::englishCount(provisional, "order", "orders");
+            panelOwed->setText(
+                panelOwed->text()
+                + S(" وفيه %1 على أحد بنوده، خارج المستحق حتى يُسعَّر.",
+                    " It also holds %1 with a line that has no price, left out of what is "
+                    "owed until priced.")
+                      .arg(apart));
+        }
         name->setText(supplier.value(QStringLiteral("name")).toString());
         phone->setText(supplier.value(QStringLiteral("phone")).toString());
         address->setText(supplier.value(QStringLiteral("address")).toString());
@@ -12158,8 +12233,10 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
         }
     };
 
-    auto find = [results, emptyList, dataDir](const QString &text) {
+    auto find = [results, emptyList, unpricedNote, creditNote, dataDir](const QString &text) {
         results->setRowCount(0);
+        bool anyUnpriced = false;
+        bool anyCredit = false;
         QJsonObject extra;
         extra.insert(QStringLiteral("query"), text);
         extra.insert(QStringLiteral("limit"), 200);
@@ -12185,12 +12262,31 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
             termsItem->setTextAlignment(Qt::AlignCenter);
             results->setItem(row, 2, termsItem);
             const int owed = supplier.value(QStringLiteral("owed_piasters")).toInt();
-            auto *owedItem = new QTableWidgetItem(owed == 0 ? QStringLiteral("—")
-                                                            : moneyText(owed));
+            if (owed < 0)
+                anyCredit = true;
+            // A minus at the end of an Arabic figure reads as a dash after the
+            // money: the credit is isolated so it stays "-3,600.00" whole.
+            auto *owedItem = new QTableWidgetItem(
+                owed == 0 ? QStringLiteral("—")
+                          : (owed < 0 ? ltrIsolate(moneyText(owed)) : moneyText(owed)));
+            if (owed < 0)
+                owedItem->setForeground(QColor(QStringLiteral("#177245")));
             owedItem->setTextAlignment(Qt::AlignCenter);
             results->setItem(row, 3, owedItem);
+            const int provisional =
+                supplier.value(QStringLiteral("provisional_orders")).toInt();
+            if (provisional > 0)
+                anyUnpriced = true;
+            auto *unpricedItem = new QTableWidgetItem(
+                provisional == 0 ? QStringLiteral("—")
+                                 : dawak::shared::groupedNumber(provisional));
+            unpricedItem->setTextAlignment(Qt::AlignCenter);
+            unpricedItem->setForeground(QColor(QStringLiteral("#8A6D00")));
+            results->setItem(row, 4, unpricedItem);
         }
         emptyList->setVisible(results->rowCount() == 0);
+        unpricedNote->setVisible(anyUnpriced);
+        creditNote->setVisible(anyCredit);
     };
 
     QObject::connect(results, &QTableWidget::cellClicked, page, [loadSupplier, results](int row, int) {
@@ -12202,7 +12298,8 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
     });
 
     QObject::connect(payButton, &QPushButton::clicked, page,
-                     [state, payAmount, payButton, panelNote, loadSupplier, find, search,
+                     [state, payAmount, payMethod, payButton, panelNote, loadSupplier, find,
+                      search,
                       dataDir]() {
                          if (state->supplierId.isEmpty()) {
                              panelNote->setText(S("اختر موردًا أولًا.",
@@ -12219,6 +12316,7 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
                          QJsonObject extra;
                          extra.insert(QStringLiteral("supplier_id"), state->supplierId);
                          extra.insert(QStringLiteral("amount_piasters"), amount);
+                         extra.insert(QStringLiteral("method"), payMethod->currentData().toString());
                          extra.insert(QStringLiteral("request_key"),
                                       requestKeyFor(QStringLiteral("supplier_payment_save"),
                                                     extra));
@@ -12487,7 +12585,7 @@ void showPurchaseForm(QWidget *parent, const QFont &heading, const QFont &body,
     auto rowTotal = [](const PurchaseLineDraft &line) {
         return line.hasCost ? line.quantity * line.costPiasters : 0;
     };
-    auto refreshTotals = [&lines, table, totalLabel, rowTotal]() {
+    auto refreshTotals = [&lines, table, totalLabel, rowTotal, note]() {
         int total = 0;
         bool anyNoCost = false;
         for (int row = 0; row < lines.size() && row < table->rowCount(); ++row) {
@@ -12504,6 +12602,25 @@ void showPurchaseForm(QWidget *parent, const QFont &heading, const QFont &body,
         if (anyNoCost)
             text += S(" · سطر بلا سعر مسجّل", " · a line with no cost recorded");
         totalLabel->setText(text);
+        // An expiry that has already gone by is not refused - a wholesaler does
+        // deliver short-dated stock - but the form says so before it is saved,
+        // because the batch will be on the shelf and cannot be sold.
+        const QDate today = QDate::currentDate();
+        int pastLines = 0;
+        for (const PurchaseLineDraft &line : lines) {
+            const QDate expiry = QDate::fromString(line.expiry.trimmed(), Qt::ISODate);
+            if (expiry.isValid() && expiry < today)
+                ++pastLines;
+        }
+        if (pastLines > 0)
+            note->setText(
+                S("الصلاحية على %1 مضت قبل اليوم: سيُسجَّل الصنف في المخزون منتهيًا ولا يُباع.",
+                  "%1 on this order is already past its date: the stock will be recorded as "
+                  "expired and cannot be sold.")
+                    .arg(g_lang == Lang::Arabic
+                             ? dawak::shared::arabicCount(pastLines, "سطر واحد", "سطران",
+                                                          "أسطر", "سطرًا")
+                             : dawak::shared::englishCount(pastLines, "line", "lines")));
     };
 
     // A line is read back off its row before anything is added up or saved, so
@@ -12792,10 +12909,16 @@ void showPurchaseForm(QWidget *parent, const QFont &heading, const QFont &body,
             logBehindTheCounter("purchase_receive refused", reason + receiveError);
             // The order itself is saved, so the list behind the form shows it
             // as a draft: saying "not saved" here would be a lie about a
-            // document that exists.
-            note->setText(S("حُفظ الأمر كمسودة ولم يُستلم. راجع الأسطر ثم استلمه من القائمة.",
-                            "The order was saved as a draft and not received. Check its lines, "
-                            "then receive it from the list."));
+            // document that exists. And an order that was already received is
+            // in stock already - telling the pharmacist to go and receive it
+            // again would send him to double the shelf.
+            if (reason.startsWith(QStringLiteral("purchase-already-received")))
+                note->setText(S("هذا الأمر مستلم بالفعل، وأصنافه في المخزون.",
+                                "This order is already received: its stock is on the shelf."));
+            else
+                note->setText(S("حُفظ الأمر كمسودة ولم يُستلم. راجع الأسطر ثم استلمه من القائمة.",
+                                "The order was saved as a draft and not received. Check its "
+                                "lines, then receive it from the list."));
             onSaved(purchaseId);
             return;
         }
@@ -12905,9 +13028,11 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
     for (int column = 1; column < 5; ++column)
         lineTable->horizontalHeader()->setSectionResizeMode(column, QHeaderView::Fixed);
     lineTable->setColumnWidth(1, 70);
-    lineTable->setColumnWidth(2, 100);
-    lineTable->setColumnWidth(3, 110);
-    lineTable->setColumnWidth(4, 110);
+    // Wide enough for "not recorded" in full: a cost that was never entered
+    // must not be cut down to "not record...", which reads like a value.
+    lineTable->setColumnWidth(2, 122);
+    lineTable->setColumnWidth(3, 100);
+    lineTable->setColumnWidth(4, 105);
     lineTable->horizontalHeader()->setMinimumSectionSize(40);
     lineTable->horizontalHeader()->setFixedHeight(30);
     lineTable->verticalHeader()->setVisible(false);
@@ -12922,6 +13047,13 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
 
     auto *panelTotal = makeLabel(QString(), body, kInk);
     panelLayout->addWidget(panelTotal);
+    // A batch that arrived already past its date is on the shelf and cannot be
+    // sold. The order says so in a line of its own, in words, in both
+    // languages: the red expiry alone could be read as a date to check later.
+    auto *expiredNote = makeLabel(QString(), small, QColor(QStringLiteral("#B4232F")));
+    expiredNote->setWordWrap(true);
+    expiredNote->setVisible(false);
+    panelLayout->addWidget(expiredNote);
 
     auto *actionRow = new QWidget;
     actionRow->setStyleSheet(QStringLiteral("background: transparent;"));
@@ -12969,7 +13101,20 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
         QStringLiteral("QPushButton { background: #fff; color: %1; border: 1px solid %1;"
                        " border-radius: 8px; padding: 0 18px; }"
                        "QPushButton:hover { background: %2; }").arg(kInk.name(), kPaper.name()));
+    // How the shop got its money back. On the account is what a shop does most
+    // days; cash is what it does when the salesman hands the notes over, and
+    // the drawer has to know or the close reads short with nothing to explain
+    // it.
+    auto *returnMethod = new QComboBox;
+    returnMethod->setFont(body);
+    returnMethod->setMinimumHeight(32);
+    returnMethod->setCursor(Qt::PointingHandCursor);
+    returnMethod->addItem(S("على الحساب", "On the account"), QStringLiteral("account"));
+    returnMethod->addItem(S("نقدًا", "Cash back"), QStringLiteral("cash"));
+    returnMethod->addItem(S("تحويل بنكي", "Bank transfer back"), QStringLiteral("bank"));
+    returnMethod->addItem(S("محفظة", "Wallet back"), QStringLiteral("wallet"));
     returnLayout->addWidget(returnField, 0);
+    returnLayout->addWidget(returnMethod, 0);
     returnLayout->addWidget(returnButton, 0);
     returnLayout->addStretch(1);
     panelLayout->addWidget(returnRow);
@@ -12982,7 +13127,7 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
 
     auto showPurchase = [state, panelTitle, panelMeta, panelTotal, panelNote, lineTable,
                          receiveButton, actionRow, returnRow, returnButton,
-                         returnField](const QJsonObject &purchase) {
+                         returnField, expiredNote](const QJsonObject &purchase) {
         state->purchaseId = purchase.value(QStringLiteral("purchase_id")).toString();
         const QString status = purchase.value(QStringLiteral("status")).toString();
         const bool received = status == QLatin1String("received");
@@ -13053,10 +13198,46 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
             auto *expiryItem = new QTableWidgetItem(
                 ltrIsolate(line.value(QStringLiteral("expiry")).toString()));
             expiryItem->setTextAlignment(Qt::AlignCenter);
+            if (line.value(QStringLiteral("expired_on_arrival")).toBool())
+                expiryItem->setForeground(QColor(QStringLiteral("#B4232F")));
             lineTable->setItem(row, 4, expiryItem);
         }
         const int total = purchase.value(QStringLiteral("total_piasters")).toInt();
-        panelTotal->setText(S("إجمالي الأمر ", "Order total ") + moneyText(total) + currencyWord());
+        // A line nobody has priced makes the total not a total: printing the
+        // sum of the other lines as "the order total" reads as free goods.
+        int unpricedLines = 0;
+        for (const QJsonValue &value : purchase.value(QStringLiteral("lines")).toArray()) {
+            if (value.toObject().value(QStringLiteral("unit_cost_piasters")).isNull())
+                ++unpricedLines;
+        }
+        if (unpricedLines > 0 && total == 0)
+            panelTotal->setText(
+                S("إجمالي الأمر غير معروف: لا سعر على أي سطر بعد.",
+                  "The order total is not known: no line on this order has a price yet."));
+        else if (unpricedLines > 0)
+            panelTotal->setText(
+                S("إجمالي الأمر غير معروف: %1 بلا سعر، والمجموع %2%3 لما سُعِّر فقط.",
+                  "The order total is not known: %1 without a price, and %2%3 is only the "
+                  "lines that have one.")
+                    .arg(g_lang == Lang::Arabic
+                             ? dawak::shared::arabicCount(unpricedLines, "سطر واحد",
+                                                          "سطران", "أسطر", "سطرًا")
+                             : dawak::shared::englishCount(unpricedLines, "line", "lines"),
+                         moneyText(total), currencyWord()));
+        else
+            panelTotal->setText(S("إجمالي الأمر ", "Order total ") + moneyText(total)
+                                + currencyWord());
+        const int expiredLines = purchase.value(QStringLiteral("expired_lines")).toInt();
+        expiredNote->setVisible(expiredLines > 0);
+        if (expiredLines > 0)
+            expiredNote->setText(
+                S("وصل هذا الأمر وفيه %1 انتهت صلاحيته قبل الاستلام: الصنف في المخزون ولا يُباع.",
+                  "This order arrived with %1 already past its expiry: the stock is on the "
+                  "shelf and cannot be sold.")
+                    .arg(g_lang == Lang::Arabic
+                             ? dawak::shared::arabicCount(expiredLines, "سطر واحد",
+                                                          "سطران", "أسطر", "سطرًا")
+                             : dawak::shared::englishCount(expiredLines, "line", "lines")));
         // Receiving is offered once. A received order keeps its lines on the
         // page and loses the button, because pressing it twice would add the
         // same stock twice.
@@ -13084,8 +13265,8 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
     };
 
     QObject::connect(returnButton, &QPushButton::clicked, page,
-                     [state, lineTable, returnField, returnNote, returnButton, loadPurchase,
-                      dataDir]() {
+                     [state, lineTable, returnField, returnMethod, returnNote, returnButton,
+                      loadPurchase, dataDir]() {
                          const int row = lineTable->currentRow();
                          if (row < 0) {
                              returnNote->setText(S("اختر سطرًا من الأمر أولًا.",
@@ -13111,6 +13292,8 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
                          QJsonObject extra;
                          extra.insert(QStringLiteral("purchase_id"), state->purchaseId);
                          extra.insert(QStringLiteral("lines"), lines);
+                         extra.insert(QStringLiteral("refund_method"),
+                                      returnMethod->currentData().toString());
                          QJsonObject reply;
                          QString error;
                          returnButton->setEnabled(false);
@@ -13120,7 +13303,14 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
                                     != QLatin1String("ok")) {
                              const QString reason = reply.value(QStringLiteral("reason")).toString();
                              logBehindTheCounter("purchase_return_save refused", reason + error);
-                             if (reason.startsWith(QStringLiteral("return-too-many")))
+                             if (reason.startsWith(
+                                     QStringLiteral("return-refund-unknown-value")))
+                                 returnNote->setText(
+                                     S("قيمة هذا الإرجاع غير معروفة، فلا يمكن ردّها نقدًا. "
+                                       "سجّله على الحساب.",
+                                       "Nobody knows what this return is worth, so it cannot "
+                                       "be paid back in cash. Record it on the account."));
+                             else if (reason.startsWith(QStringLiteral("return-too-many")))
                                  returnNote->setText(
                                      S("لا يمكن إرجاع أكثر مما بقي من هذا الأمر.",
                                        "You cannot return more than is left on this order."));
@@ -13142,15 +13332,31 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
                          // lines and the note cannot disagree about the shelf.
                          loadPurchase(state->purchaseId);
                          returnButton->setEnabled(true);
-                         returnNote->setText(
-                             doc.value(QStringLiteral("cost_recorded")).toBool()
-                                 ? S("سُجّل الإرجاع. قيمته %1.",
-                                     "Return recorded. Its value is %1.")
-                                       .arg(moneyText(doc.value(QStringLiteral("total_piasters"))
-                                                          .toInt()))
-                                 : S("سُجّل الإرجاع بلا قيمة: سعر هذه الدفعة غير مسجّل.",
-                                     "Return recorded with no value: the cost of that batch is "
-                                     "not recorded."));
+                         const QString refundMethod =
+                             returnMethod->currentData().toString();
+                         const QString value =
+                             moneyText(doc.value(QStringLiteral("total_piasters")).toInt());
+                         if (!doc.value(QStringLiteral("cost_recorded")).toBool())
+                             returnNote->setText(
+                                 S("سُجّل الإرجاع بلا قيمة: سعر هذه الدفعة غير مسجّل.",
+                                   "Return recorded with no value: the cost of that batch is "
+                                   "not recorded."));
+                         else if (refundMethod == QLatin1String("cash"))
+                             returnNote->setText(
+                                 S("سُجّل الإرجاع، ودخل %1 ج.م إلى الدرج اليوم.",
+                                   "Return recorded, and %1 EGP came into the drawer today.")
+                                   .arg(value));
+                         else if (refundMethod == QLatin1String("account"))
+                             returnNote->setText(
+                                 S("سُجّل الإرجاع. قيمته %1، ونُقصت من المستحق.",
+                                   "Return recorded. Its value is %1, taken off what is owed.")
+                                   .arg(value));
+                         else
+                             returnNote->setText(
+                                 S("سُجّل الإرجاع. قيمته %1، رُدّت لا نقدًا فلا تدخل الدرج.",
+                                   "Return recorded. Its value is %1, paid back without cash "
+                                   "so it does not touch the drawer.")
+                                   .arg(value));
                      });
 
     auto find = [results, emptyList, dataDir](const QString &text) {
@@ -13188,8 +13394,14 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
                 purchase.value(QStringLiteral("line_count")).toInt()));
             linesItem->setTextAlignment(Qt::AlignCenter);
             results->setItem(row, 2, linesItem);
+            // An order with a line nobody has priced has no total: a zero here
+            // reads as goods that came for free.
+            const int unpriced = purchase.value(QStringLiteral("unpriced_lines")).toInt();
             auto *totalItem = new QTableWidgetItem(
-                moneyText(purchase.value(QStringLiteral("total_piasters")).toInt()));
+                unpriced > 0 ? S("بلا سعر", "not priced")
+                             : moneyText(purchase.value(QStringLiteral("total_piasters")).toInt()));
+            if (unpriced > 0)
+                totalItem->setForeground(QColor(QStringLiteral("#8A6D00")));
             totalItem->setTextAlignment(Qt::AlignCenter);
             results->setItem(row, 3, totalItem);
             auto *paidItem = new QTableWidgetItem(
@@ -13816,7 +14028,18 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
         if (cashCaption)
             cashCaption->setText(S("الداخل ناقص الخارج", "Money in less money out") + closedMark);
         const int expected = previewFigures.value(QStringLiteral("expected_cash_piasters")).toInt();
-        expectedLabel->setText(S("المتوقع في الدرج: ", "Expected in the drawer: ")
+        // A day that has been closed was closed on a figure. This one is worked
+        // out now, with the rules the program has today, and the two can differ
+        // when the way a figure is counted changes between versions. Saying
+        // which is which is the difference between a shop reading a change and
+        // a shop reading a theft.
+        const int signedExpected =
+            closed.value(QStringLiteral("expected_cash_piasters")).toInt();
+        const bool recomputedDiffers = !closed.isEmpty() && signedExpected != expected;
+        expectedLabel->setText((recomputedDiffers
+                                    ? S("المتوقع في الدرج (محسوب الآن): ",
+                                        "Expected in the drawer (recomputed now): ")
+                                    : S("المتوقع في الدرج: ", "Expected in the drawer: "))
                                + moneyText(expected) + currencyWord());
         const QJsonObject figures = previewFigures.value(QStringLiteral("figures")).toObject();
         const int cashToday = figures.value(QStringLiteral("today_cash_piasters")).toInt()
@@ -13864,10 +14087,24 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
             closeRow->setVisible(false);
             closeLine->setStyleSheet(
                 QStringLiteral("color: %1; background: transparent;").arg(kMuted.name()));
-            setLeadText(closeLine,
-                        S("أُغلق هذا اليوم: المعدود %1 ج.م، والفرق %2 ج.م.",
-                          "This day is closed: counted %1 EGP, a difference of %2 EGP.")
-                            .arg(moneyText(countedBefore), signedMoneyText(difference)));
+            // The close is a record: its own date, its own expected figure, its
+            // own count and its own difference, quoted as they were signed off.
+            QString closedText =
+                S("أُغلق يوم %1 على المتوقع %2 ج.م، والمعدود %3 ج.م، والفرق %4 ج.م.",
+                  "The day %1 was closed on an expected %2 EGP, counted %3 EGP, a difference "
+                  "of %4 EGP.")
+                    .arg(closed.value(QStringLiteral("day")).toString(),
+                         moneyText(signedExpected), moneyText(countedBefore),
+                         signedMoneyText(difference));
+            if (recomputedDiffers) {
+                closedText += QStringLiteral(" ")
+                              + S("الرقم أعلاه محسوب الآن: الفرق بين الرقمين تغيّر في طريقة "
+                                  "الحساب، وليس مالًا تحرّك.",
+                                  "The figure above is worked out now: the difference between "
+                                  "the two is a change in how the program counts, not money "
+                                  "that moved.");
+            }
+            setLeadText(closeLine, closedText);
         } else {
             countRow->setVisible(true);
             closeRow->setVisible(true);
@@ -14580,6 +14817,10 @@ QWidget *buildReports(const QFont &heading, const QFont &body, const QFont &smal
         // read and draws zeros is a page that says the shop sold nothing today.
         bool loaded = false;
         QString failure;
+        // When the figures on the page were read. A page that keeps showing a
+        // read it could not refresh has to say how old it is, or an old figure
+        // looks like a live one.
+        QString readAt;
     };
     auto *state = new ReportsState;
     state->key = QStringLiteral("sales_by_day");
@@ -14604,6 +14845,7 @@ QWidget *buildReports(const QFont &heading, const QFont &body, const QFont &smal
         state->bundle = reply.value(QStringLiteral("reports")).toObject();
         state->loaded = true;
         state->failure.clear();
+        state->readAt = QTime::currentTime().toString(QStringLiteral("HH:mm"));
         return true;
     };
 
@@ -14657,7 +14899,9 @@ QWidget *buildReports(const QFont &heading, const QFont &body, const QFont &smal
         table->setVisible(!view.columns.isEmpty());
         notesLabel->setText(view.notes.join(QStringLiteral("\n")));
         printButton->setEnabled(true);
-        statusLabel->clear();
+        statusLabel->setText(state->readAt.isEmpty()
+                                 ? QString()
+                                 : S("قُرئت في %1", "read at %1").arg(state->readAt));
         Q_UNUSED(small)
     };
 

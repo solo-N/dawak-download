@@ -424,6 +424,44 @@ int main(int argc, char *argv[])
                        .size()));
 
 
+    // --- a batch with no date on the box ------------------------------------
+    // An empty date is not a date. Stored as an empty string it sorted before
+    // every real one, so the batch counted as expired and failed the "still
+    // good" test that decides what is on hand: the same units were reported as
+    // gone off and as not in stock.
+    {
+        QJsonObject beforeSummaryExtra;
+        beforeSummaryExtra.insert(QStringLiteral("expiry_days"), 90);
+        const QJsonObject beforeReply =
+            exchange(dataDir, token, QStringLiteral("stock_summary"), beforeSummaryExtra, &error);
+        const QJsonObject beforeSummary = beforeReply.value(QStringLiteral("summary")).toObject();
+
+        QJsonArray undated;
+        undated.append(line(panadol, 4, 2500, QStringLiteral("PN-UNDATED"), QString()));
+        QJsonObject undatedOrder = order(supplierId, undated);
+        const QJsonObject written =
+            purchaseReply(dataDir, token, QStringLiteral("purchase_save"), undatedOrder, &error);
+        QJsonObject undatedReceive;
+        undatedReceive.insert(QStringLiteral("purchase_id"),
+                              written.value(QStringLiteral("purchase_id")).toString());
+        purchaseReply(dataDir, token, QStringLiteral("purchase_receive"), undatedReceive, &error);
+
+        const QJsonObject afterReply =
+            exchange(dataDir, token, QStringLiteral("stock_summary"), beforeSummaryExtra, &error);
+        const QJsonObject afterSummary = afterReply.value(QStringLiteral("summary")).toObject();
+        check(afterSummary.value(QStringLiteral("units_on_hand")).toInt()
+                  == beforeSummary.value(QStringLiteral("units_on_hand")).toInt() + 4,
+              "a batch with no expiry written on it is still on hand",
+              QStringLiteral("before %1, after %2")
+                  .arg(beforeSummary.value(QStringLiteral("units_on_hand")).toInt())
+                  .arg(afterSummary.value(QStringLiteral("units_on_hand")).toInt()));
+        check(afterSummary.value(QStringLiteral("expired_units")).toInt()
+                  == beforeSummary.value(QStringLiteral("expired_units")).toInt(),
+              "and it is not called expired for having no date",
+              QStringLiteral("before %1, after %2")
+                  .arg(beforeSummary.value(QStringLiteral("expired_units")).toInt())
+                  .arg(afterSummary.value(QStringLiteral("expired_units")).toInt()));
+    }
     service.terminate();
     service.waitForFinished(5000);
     std::printf("\n%d failure(s)\n", g_failures);

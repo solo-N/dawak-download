@@ -225,12 +225,12 @@ int main(int argc, char *argv[])
     // --- the schema and its record -----------------------------------------
     const qint64 versions = scalar(dataDir, QStringLiteral("SELECT COUNT(*) FROM schema_migrations"));
     const qint64 newest = scalar(dataDir, QStringLiteral("SELECT MAX(version) FROM schema_migrations"));
-    check(newest == 29, "the newest migration is recorded", QString::number(newest));
-    check(versions == 29, "every migration from 1 to 29 has its row",
+    check(newest == 33, "the newest migration is recorded", QString::number(newest));
+    check(versions == 33, "every migration from 1 to 33 has its row",
           QStringLiteral("%1 rows").arg(versions));
     const qint64 gaps = scalar(
         dataDir,
-        QStringLiteral("WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM n WHERE v < 29)"
+        QStringLiteral("WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM n WHERE v < 31)"
                        " SELECT COUNT(*) FROM n WHERE v NOT IN (SELECT version FROM schema_migrations)"));
     check(gaps == 0, "and none of them is missing", QStringLiteral("%1 missing").arg(gaps));
     check(scalar(dataDir, QStringLiteral("SELECT COUNT(*) FROM pragma_table_info('sales')"

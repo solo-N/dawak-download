@@ -23,6 +23,13 @@ struct ImportStats
     int rejectedMissingId = 0;
     int rejectedMissingName = 0;
     int rejectedBadPrice = 0;
+    // The same medicine twice in one file. The later row used to overwrite the
+    // earlier one - its name, its maker, its barcode - so a duplicated line
+    // quietly replaced a medicine with whatever the copy said.
+    int rejectedDuplicateId = 0;
+    // A barcode that already belongs to a different medicine. Two medicines
+    // with one barcode is a scan at the till that can sell the wrong one.
+    int rejectedBarcodeTaken = 0;
     // A record the export marks inactive: still in the file, not on the shelf.
     int rejectedInactive = 0;
     int withBarcode = 0;
