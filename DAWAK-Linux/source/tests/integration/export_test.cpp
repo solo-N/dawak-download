@@ -127,6 +127,10 @@ bool sellOnce(const QString &dataDir, const QString &token, int price, QString *
     lines.append(line);
     QJsonObject post;
     post.insert(QStringLiteral("lines"), lines);
+    QJsonObject payment;
+    payment.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    payment.insert(QStringLiteral("received_piasters"), 1000000);
+    post.insert(QStringLiteral("payment"), payment);
     return exchange(dataDir, token, QStringLiteral("post_sale"), post, error)
                .value(QStringLiteral("status"))
                .toString()

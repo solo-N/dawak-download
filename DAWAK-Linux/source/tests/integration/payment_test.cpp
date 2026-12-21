@@ -340,20 +340,21 @@ int main(int argc, char *argv[])
               .value(QStringLiteral("payments")).toArray().size() == 2,
           "the payments read back from the database, not from the reply", error);
 
-    // --- 3. no payment named is still the exact-cash sale -------------------
+    // --- 3. no payment named is refused, not filled in as cash --------------
+    // This used to write the sale as an exact-cash sale. That put money in the
+    // day's takings that nobody handed over, so the sale is refused instead.
     QJsonArray plainLines;
     plainLines.append(line(QStringLiteral("MED-3"), 1));
     QJsonObject plainExtra;
     plainExtra.insert(QStringLiteral("lines"), plainLines);
     const QJsonObject plainPosted =
         exchange(dataDir, token, QStringLiteral("post_sale"), plainExtra, &error);
-    const QJsonObject plainSale = plainPosted.value(QStringLiteral("sale")).toObject();
-    check(plainPosted.value(QStringLiteral("status")).toString() == QLatin1String("ok")
-              && plainSale.value(QStringLiteral("payment_method")).toString()
-                     == QLatin1String("cash")
-              && plainSale.value(QStringLiteral("amount_received_piasters")).toInt() == 12000
-              && plainSale.value(QStringLiteral("change_piasters")).toInt() == 0,
-          "a sale that names no payment is the exact cash sale it always was", error);
+    check(plainPosted.value(QStringLiteral("status")).toString() == QLatin1String("refused")
+              && plainPosted.value(QStringLiteral("reason")).toString()
+                     == QLatin1String("empty-payment"),
+          "a sale that names no payment is refused", plainPosted.value(QStringLiteral("reason")).toString());
+    check(saleCount(dataDir, token) == 2, "and it wrote no sale",
+          QString::number(saleCount(dataDir, token)));
 
     // --- 4. the refusals, and nothing written by any of them ---------------
     const int before = saleCount(dataDir, token);

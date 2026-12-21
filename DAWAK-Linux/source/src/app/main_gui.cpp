@@ -324,6 +324,30 @@ QLineEdit *formField(const QFont &body, const QString &placeholder)
     return field;
 }
 
+// A field holding an amount the cashier is about to replace.
+//
+// The till opens the cash box with the exact total already in it, and the
+// cashier's next move is to type what the customer handed over. Without this,
+// a click puts the caret in the middle of "45.00" and the note he types lands
+// inside the figure: 100 becomes 45.1000, which reads as 45.10, and the screen
+// tells him to give 0.10 change on a hundred. The first click selects the whole
+// amount, so what he types replaces it. Every click on the field selects the
+// whole figure, because a click that quietly puts a caret inside it is the
+// mistake this guards against; a single wrong digit is corrected with the arrow
+// keys, which do not go through here.
+class AmountEdit : public QLineEdit
+{
+public:
+    explicit AmountEdit(QWidget *parent = nullptr) : QLineEdit(parent) {}
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        QLineEdit::mousePressEvent(event);
+        selectAll();
+    }
+};
+
 // QLabel mirrors a side request (AlignLeft or AlignRight) against the direction
 // of its own text, not against the widget's direction. So in the Arabic window
 // AlignRight on Arabic text draws at the left edge, while the same request on a
@@ -7287,6 +7311,10 @@ QString tillMessage(const QString &error)
         return S("هذا الصنف لم يعد في الكتالوج.", "This item is no longer in the catalogue.");
     if (code == QLatin1String("bad-quantity"))
         return S("الكمية في هذا السطر غير صحيحة.", "The quantity on that line is not valid.");
+    if (code == QLatin1String("day-closed"))
+        return S("يوم هذه الفاتورة مغلق، فلا تُلغى بعده. أرجع الأصناف في فاتورة إرجاع بتاريخ اليوم.",
+                 "The day this sale belongs to is closed, so it cannot be voided now. Give the "
+                 "items back on a return dated today.");
     if (code == QLatin1String("empty-payment"))
         return S("لم يُدخل أي مبلغ مدفوع.", "No payment has been entered.");
     if (code == QLatin1String("payment-sum") || code == QLatin1String("payment-short")
@@ -7907,7 +7935,7 @@ QWidget *buildTill(const QFont &heading, const QFont &body, const QFont &small, 
         // because a price broken between two digits cannot be read at all.
         label->setWordWrap(true);
         label->setFixedWidth(dawak::metrics::FormLabelWidth);
-        auto *field = new QLineEdit;
+        auto *field = new AmountEdit;
         field->setFont(body);
         field->setAlignment(Qt::AlignCenter);
         field->setMaximumWidth(110);
@@ -14097,12 +14125,18 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
                          moneyText(signedExpected), moneyText(countedBefore),
                          signedMoneyText(difference));
             if (recomputedDiffers) {
+                // The gap has two causes and the screen does not know which one
+                // it is looking at: something recorded on this day after the
+                // close, or a change in how the drawer is counted. Naming only
+                // the second one told a shop that had sold after the close that
+                // its money had not moved.
                 closedText += QStringLiteral(" ")
-                              + S("الرقم أعلاه محسوب الآن: الفرق بين الرقمين تغيّر في طريقة "
-                                  "الحساب، وليس مالًا تحرّك.",
-                                  "The figure above is worked out now: the difference between "
-                                  "the two is a change in how the program counts, not money "
-                                  "that moved.");
+                              + S("الرقم أعلاه محسوب الآن: الفرق بين الرقمين إما حركة "
+                                  "سُجلت على هذا اليوم بعد إغلاقه، وإما تغيّر في طريقة حساب "
+                                  "الدرج.",
+                                  "The figure above is worked out now: the gap between the two "
+                                  "is either something recorded on this day after the close, or "
+                                  "a change in how the drawer is counted.");
             }
             setLeadText(closeLine, closedText);
         } else {
@@ -14149,6 +14183,18 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
     QObject::connect(closeButton, &QPushButton::clicked, page,
                      [dataDir, counted, closeNoteField, closeLine, loadClose, loadSummary]() {
                          int piasters = 0;
+                         if (counted->text().trimmed().isEmpty()) {
+                             // An empty box is not a count of zero, and telling him
+                             // the amount cannot be negative sends him looking for a
+                             // minus sign that is not there.
+                             closeLine->setStyleSheet(QStringLiteral(
+                                 "color: #B4232F; background: transparent;"));
+                             setLeadText(closeLine,
+                                         S("اكتب المبلغ الموجود في الدرج فعلًا، ثم أغلق اليوم.",
+                                           "Type what is actually in the drawer, then close the "
+                                           "day."));
+                             return;
+                         }
                          if (!piastersFromText(counted->text(), &piasters) || piasters < 0) {
                              closeLine->setStyleSheet(QStringLiteral(
                                  "color: #B4232F; background: transparent;"));
@@ -15800,6 +15846,18 @@ QWidget *buildDelivery(const QFont &heading, const QFont &body, const QFont &sma
                                     != QLatin1String("ok")) {
                              const QString reason = reply.value(QStringLiteral("reason")).toString();
                              logBehindTheCounter("delivery_save failed", reason.isEmpty() ? error : reason);
+                             if (reason.startsWith(QLatin1String("delivery-sale-posted"))) {
+                                 // The sale is already in the day. The order cannot
+                                 // be rewritten under it; the way back is to move it
+                                 // out of Delivered, which reverses the sale, then edit.
+                                 setNoteLine(panelNote,
+                                             S("فاتورة هذا الطلب مسجلة بالفعل، فلا يتغير الطلب "
+                                               "تحتها. أرجعه من «تم التسليم» أولًا ثم عدّله.",
+                                               "This order's sale is already posted, so the order "
+                                               "cannot be changed under it. Move it back from "
+                                               "Delivered first, then edit it."));
+                                 return;
+                             }
                              setNoteLine(panelNote, S("لم يُحفظ الطلب. راجع الاسم والهاتف والأدوية.",
                                                   "The order was not saved. Check the name, the "
                                                   "phone and the medicines."));

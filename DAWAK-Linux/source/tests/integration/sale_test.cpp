@@ -214,8 +214,17 @@ int main(int argc, char *argv[])
     QJsonArray lines;
     lines.append(line(QStringLiteral("MED-1"), 3)); // 3 x 4500 = 13500
     lines.append(line(QStringLiteral("MED-2"), 2)); // 2 x 8750 = 17500
+    // Every sale names how the money arrived: the till always sends this, and a
+    // sale that names nothing is refused rather than filled in as cash.
+    QJsonObject paidRow;
+    paidRow.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    paidRow.insert(QStringLiteral("amount_piasters"), 31000);
+    paidRow.insert(QStringLiteral("tendered_piasters"), 31000);
+    QJsonArray paidRows;
+    paidRows.append(paidRow);
     QJsonObject postExtra;
     postExtra.insert(QStringLiteral("lines"), lines);
+    postExtra.insert(QStringLiteral("payments"), paidRows);
     const QJsonObject posted =
         exchange(dataDir, token, QStringLiteral("post_sale"), postExtra, &error);
     const QJsonObject sale = posted.value(QStringLiteral("sale")).toObject();
@@ -308,6 +317,20 @@ int main(int argc, char *argv[])
     check(emptySale.value(QStringLiteral("status")).toString() == QLatin1String("refused")
               && emptySale.value(QStringLiteral("reason")).toString() == QLatin1String("empty-sale"),
           "an empty sale is refused", emptySale.value(QStringLiteral("reason")).toString());
+
+    // A sale that says nothing about how it was paid used to be written as a
+    // full cash payment, so the day's takings held money nobody handed over.
+    QJsonArray noPaymentLines;
+    noPaymentLines.append(line(QStringLiteral("MED-1"), 1));
+    QJsonObject noPaymentExtra;
+    noPaymentExtra.insert(QStringLiteral("lines"), noPaymentLines);
+    const QJsonObject noPaymentSale =
+        exchange(dataDir, token, QStringLiteral("post_sale"), noPaymentExtra, &error);
+    check(noPaymentSale.value(QStringLiteral("status")).toString() == QLatin1String("refused")
+              && noPaymentSale.value(QStringLiteral("reason")).toString()
+                     == QLatin1String("empty-payment"),
+          "a sale that names no payment is refused, not written as cash",
+          noPaymentSale.value(QStringLiteral("reason")).toString());
 
     QJsonArray unknownLines;
     unknownLines.append(line(QStringLiteral("NO-SUCH-MEDICINE"), 1));
@@ -528,6 +551,13 @@ int main(int argc, char *argv[])
     secondLines.append(line(QStringLiteral("MED-3"), 1));
     QJsonObject secondExtra;
     secondExtra.insert(QStringLiteral("lines"), secondLines);
+    QJsonObject secondPaid;
+    secondPaid.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    secondPaid.insert(QStringLiteral("amount_piasters"), 12000);
+    secondPaid.insert(QStringLiteral("tendered_piasters"), 12000);
+    QJsonArray secondPaidRows;
+    secondPaidRows.append(secondPaid);
+    secondExtra.insert(QStringLiteral("payments"), secondPaidRows);
     const QJsonObject secondSale =
         exchange(dataDir, token, QStringLiteral("post_sale"), secondExtra, &error);
     check(secondSale.value(QStringLiteral("sale")).toObject().value(QStringLiteral("number")).toInt() == 3,

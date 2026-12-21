@@ -272,6 +272,10 @@ int main(int argc, char *argv[])
     saleLines.append(saleLine);
     QJsonObject sale;
     sale.insert(QStringLiteral("lines"), saleLines);
+    QJsonObject payment;
+    payment.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    payment.insert(QStringLiteral("received_piasters"), 1000000);
+    sale.insert(QStringLiteral("payment"), payment);
     sale.insert(QStringLiteral("customer_id"), customerId);
     const QJsonObject posted =
         exchange(dataDir, token, QStringLiteral("post_sale"), sale, &error);
@@ -318,6 +322,10 @@ int main(int argc, char *argv[])
     secondLines.append(secondLine);
     QJsonObject secondSale;
     secondSale.insert(QStringLiteral("lines"), secondLines);
+    QJsonObject payment2;
+    payment2.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    payment2.insert(QStringLiteral("received_piasters"), 1000000);
+    secondSale.insert(QStringLiteral("payment"), payment2);
     const QJsonObject secondPosted =
         exchange(dataDir, token, QStringLiteral("post_sale"), secondSale, &error);
     check(secondPosted.value(QStringLiteral("status")).toString() == QLatin1String("ok"),

@@ -4578,6 +4578,43 @@ QJsonObject saveDelivery(QSqlDatabase &db, const QJsonObject &in, QString *error
         medicine.finish();
     }
 
+    // An order that has already posted its sale is a record of money the shop
+    // has counted and stock that has left the shelf. Changing its lines or its
+    // fee afterwards leaves the order saying one thing and the sale behind it
+    // another, with nothing on the screen to show which is true - and the driver
+    // is sent for a total the till never took. The way to change it is to move
+    // it back out of delivered, which voids the sale, and then edit it.
+    if (!orderId.isEmpty()) {
+        const QJsonObject stored = deliveryDocument(db, orderId);
+        if (!stored.isEmpty()) {
+            const QString saleId = stored.value(QStringLiteral("sale_id")).toString();
+            const QString storedStatus = stored.value(QStringLiteral("status")).toString();
+            const bool counted = !saleId.isEmpty()
+                                 || storedStatus == QLatin1String("delivered")
+                                 || storedStatus == QLatin1String("returned");
+            if (counted) {
+                bool changed =
+                    stored.value(QStringLiteral("fee_piasters")).toInt() != fee;
+                const QJsonArray storedLines = stored.value(QStringLiteral("lines")).toArray();
+                if (!changed)
+                    changed = storedLines.size() != lines.size();
+                for (int index = 0; !changed && index < storedLines.size(); ++index) {
+                    const QJsonObject line = storedLines.at(index).toObject();
+                    changed = line.value(QStringLiteral("medicine_id")).toString()
+                                  != lines.at(index).medicineId
+                              || line.value(QStringLiteral("quantity")).toInt()
+                                     != lines.at(index).quantity
+                              || line.value(QStringLiteral("unit_price_piasters")).toInt()
+                                     != lines.at(index).price;
+                }
+                if (changed) {
+                    *error = QStringLiteral("delivery-sale-posted:%1").arg(orderId);
+                    return {};
+                }
+            }
+        }
+    }
+
     if (!db.transaction()) {
         *error = QStringLiteral("cannot-start-transaction");
         return {};
@@ -5853,6 +5890,11 @@ bool staffAllows(QSqlDatabase &db, const QString &command, const QJsonObject &re
     if (command.startsWith(QLatin1String("delivery_"))) return may("delivery");
     if (command.startsWith(QLatin1String("expense_"))) return may("finance");
     if (command == QLatin1String("finance_summary")) return may("finance");
+    // The close is the money page's own work: the drawer count and the day's
+    // sign-off belong to whoever the shop trusted with Finance.
+    if (command == QLatin1String("day_close_preview") || command == QLatin1String("day_close_save")
+        || command == QLatin1String("day_close_list"))
+        return may("finance");
     if (command == QLatin1String("reports_bundle")) return may("reports");
     if (command == QLatin1String("templates_get")) return may("printing") || may("selling");
     if (command == QLatin1String("templates_save")) return may("printing");
@@ -6719,10 +6761,12 @@ QJsonObject postSaleImpl(QSqlDatabase &db, const QJsonArray &linesIn,
         rowsIn.append(row);
     }
     if (rowsIn.isEmpty()) {
-        QJsonObject exact; // no payment named: the customer paid the total in cash
-        exact.insert(QStringLiteral("method"), QStringLiteral("cash"));
-        exact.insert(QStringLiteral("amount_piasters"), totalPiasters);
-        rowsIn.append(exact);
+        // A sale has to say how the money arrived. Filling in a cash payment
+        // for the whole total here put money in the day's takings that nobody
+        // handed over, and the drawer then came up short against a figure the
+        // program had invented. Refused instead.
+        *error = QStringLiteral("empty-payment");
+        return {};
     }
 
     int paidTotal = 0;
@@ -7032,7 +7076,8 @@ QJsonObject voidSale(QSqlDatabase &db, const QString &saleId, const QString &rea
                      const QString &reason, QString *error, bool ownTransaction)
 {
     QSqlQuery sale(db);
-    sale.prepare(QStringLiteral("SELECT total_piasters, line_count FROM sales WHERE sale_id = ?"));
+    sale.prepare(QStringLiteral("SELECT total_piasters, line_count, posted_day"
+                                " FROM sales WHERE sale_id = ?"));
     sale.addBindValue(saleId);
     if (!sale.exec() || !sale.next()) {
         *error = QStringLiteral("unknown-sale");
@@ -7040,6 +7085,22 @@ QJsonObject voidSale(QSqlDatabase &db, const QString &saleId, const QString &rea
     }
     const int total = sale.value(0).toInt();
     const int lineCount = sale.value(1).toInt();
+    const QString saleDay = sale.value(2).toString();
+
+    // A day that has been closed is a day the shop signed off. A void moves the
+    // day's takings, so undoing a sale the close already counted would leave the
+    // closed figures and the sales behind them disagreeing, and the gap would
+    // look like a cashier who took it. Refused; what came back goes in as a
+    // return against today, which is a correction the shop makes on purpose.
+    if (!saleDay.isEmpty()) {
+        QSqlQuery closed(db);
+        closed.prepare(QStringLiteral("SELECT 1 FROM day_closures WHERE day = ?"));
+        closed.addBindValue(saleDay);
+        if (closed.exec() && closed.next()) {
+            *error = QStringLiteral("day-closed:%1").arg(saleDay);
+            return {};
+        }
+    }
 
     QSqlQuery existing(db);
     existing.prepare(QStringLiteral("SELECT void_id FROM sale_voids WHERE sale_id = ?"));

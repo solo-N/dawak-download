@@ -158,6 +158,11 @@ QJsonObject postSale(const QString &dataDir, const QString &token, const QString
     lines.append(line);
     QJsonObject extra;
     extra.insert(QStringLiteral("lines"), lines);
+    // The sale names how it was paid, as every caller must now.
+    QJsonObject payment;
+    payment.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    payment.insert(QStringLiteral("received_piasters"), 1000000);
+    extra.insert(QStringLiteral("payment"), payment);
     return exchange(dataDir, token, QStringLiteral("post_sale"), extra, error);
 }
 
@@ -372,6 +377,10 @@ int main(int argc, char *argv[])
           "the service enforces the assistant's new Finance permission");
     check(reason(exchange(dataDir, token, QStringLiteral("stock_summary"), {}, &error))
               == QLatin1String("staff-access-denied"), "the service enforces the removed Stock permission");
+    // The close is part of the money: a shop that gave the assistant the Finance
+    // page expected the drawer count to come with it, and it did not.
+    check(ok(exchange(dataDir, token, QStringLiteral("day_close_preview"), {}, &error)),
+          "the close comes with the Finance page");
 
     // By default, signing out blocks selling once the owner has set up accounts.
     exchange(dataDir, token, QStringLiteral("staff_sign_out"), {}, &error);

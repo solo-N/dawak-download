@@ -156,6 +156,11 @@ QJsonObject postSale(const QString &dataDir, const QString &token, const QJsonAr
 {
     QJsonObject extra;
     extra.insert(QStringLiteral("lines"), lines);
+    // The sale names how it was paid, as every caller must now.
+    QJsonObject payment;
+    payment.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    payment.insert(QStringLiteral("received_piasters"), 1000000);
+    extra.insert(QStringLiteral("payment"), payment);
     return exchange(dataDir, token, QStringLiteral("post_sale"), extra, error);
 }
 

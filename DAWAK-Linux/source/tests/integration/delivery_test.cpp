@@ -351,6 +351,33 @@ int main(int argc, char *argv[])
           "at the order's total plus the fare the customer handed over",
           QString::number(firstDay.value(QStringLiteral("total_piasters")).toInt()));
 
+    // The order that posted its sale cannot be rewritten under it. The driver
+    // is sent for a total the till never took if it can, and the shelf has
+    // already given up the units the sale counted.
+    QJsonArray changedLines;
+    changedLines.append(orderLine(panadol, 5));
+    QJsonObject rewrite = orderFields(QStringLiteral("منى عبد الله"),
+                                      QStringLiteral("01001234567"),
+                                      QStringLiteral("شارع البحر، الدور الثالث"),
+                                      QStringLiteral("أول المدينة"), 3000, changedLines);
+    rewrite.insert(QStringLiteral("order_id"), orderId);
+    const QJsonObject rewritten =
+        exchange(dataDir, token, QStringLiteral("delivery_save"), rewrite, &error);
+    check(rewritten.value(QStringLiteral("status")).toString() == QLatin1String("refused")
+              && rewritten.value(QStringLiteral("reason")).toString()
+                     .startsWith(QLatin1String("delivery-sale-posted")),
+          "a delivered order's lines and fare cannot be changed under its sale",
+          rewritten.value(QStringLiteral("reason")).toString());
+    const QJsonObject stillTheSame =
+        exchange(dataDir, token, QStringLiteral("delivery_get"),
+                 QJsonObject{{QStringLiteral("order_id"), orderId}}, &error)
+            .value(QStringLiteral("order"))
+            .toObject();
+    check(stillTheSame.value(QStringLiteral("total_piasters")).toInt() == 2 * 4500 + 8000
+              && stillTheSame.value(QStringLiteral("fee_piasters")).toInt() == 1000,
+          "and the order still says what the sale counted",
+          QString::number(stillTheSame.value(QStringLiteral("total_piasters")).toInt()));
+
     // The fare is a line of the sale, not a footnote: the slip prints it under
     // the medicines and the takings above count it. It is not a medicine, so it
     // carries no stock and no units, and it cannot be given back.

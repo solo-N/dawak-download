@@ -130,8 +130,8 @@ QString addMedicine(const QString &dataDir, const QString &token, int price, QSt
     return reply.value(QStringLiteral("medicine_id")).toString();
 }
 
-bool sell(const QString &dataDir, const QString &token, const QString &medicineId, int quantity,
-          QString *error)
+QString sell(const QString &dataDir, const QString &token, const QString &medicineId, int quantity,
+          int unitPrice, QString *error)
 {
     QJsonObject line;
     line.insert(QStringLiteral("medicine_id"), medicineId);
@@ -140,9 +140,17 @@ bool sell(const QString &dataDir, const QString &token, const QString &medicineI
     lines.append(line);
     QJsonObject extra;
     extra.insert(QStringLiteral("lines"), lines);
+    // Paid in full in cash, so the drawer holds exactly what the day took.
+    QJsonObject payment;
+    payment.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    payment.insert(QStringLiteral("amount_piasters"), unitPrice * quantity);
+    payment.insert(QStringLiteral("tendered_piasters"), unitPrice * quantity);
+    QJsonArray payments;
+    payments.append(payment);
+    extra.insert(QStringLiteral("payments"), payments);
     const QJsonObject posted =
         exchange(dataDir, token, QStringLiteral("post_sale"), extra, error);
-    return posted.value(QStringLiteral("status")).toString() == QLatin1String("ok");
+    return posted.value(QStringLiteral("sale")).toObject().value(QStringLiteral("sale_id")).toString();
 }
 
 bool spend(const QString &dataDir, const QString &token, const QString &day, int piasters,
@@ -217,7 +225,8 @@ int main(int argc, char *argv[])
     check(saveOpeningCash(dataDir, token, 10000, &error), "the shop sets its starting cash", error);
     const QString medicine = addMedicine(dataDir, token, 4500, &error);
     check(!medicine.isEmpty(), "a medicine is in the catalogue", error);
-    check(sell(dataDir, token, medicine, 2, &error), "two units are sold for 90.00", error);
+    const QString soldSale = sell(dataDir, token, medicine, 2, 4500, &error);
+    check(!soldSale.isEmpty(), "two units are sold for 90.00", error);
     check(spend(dataDir, token, today(), 2000, &error), "a 20.00 bill is paid from the drawer",
           error);
 
@@ -285,6 +294,23 @@ int main(int argc, char *argv[])
     const QJsonObject after = preview(dataDir, token, today(), &error);
     check(after.value(QStringLiteral("expected_cash_piasters")).toInt() == 16500,
           "and the close stored earlier is left exactly as it was");
+
+    // --- 4b. a closed day's sale cannot be voided under it -----------------
+    QJsonObject voidExtra;
+    voidExtra.insert(QStringLiteral("sale_id"), soldSale);
+    voidExtra.insert(QStringLiteral("reason_code"), QStringLiteral("wrong-item"));
+    voidExtra.insert(QStringLiteral("reason"), QStringLiteral("probe"));
+    const QJsonObject voided =
+        exchange(dataDir, token, QStringLiteral("void_sale"), voidExtra, &error);
+    check(voided.value(QStringLiteral("status")).toString() == QLatin1String("refused")
+              && voided.value(QStringLiteral("reason")).toString()
+                     .startsWith(QLatin1String("day-closed")),
+          "a sale the closed day counted cannot be voided under it",
+          voided.value(QStringLiteral("reason")).toString());
+    const QJsonObject stillClosed = preview(dataDir, token, today(), &error);
+    check(stillClosed.value(QStringLiteral("expected_cash_piasters")).toInt() == 16500,
+          "and the closed day still expects what it counted",
+          QString::number(stillClosed.value(QStringLiteral("expected_cash_piasters")).toInt()));
 
     // --- 5. what is refused ------------------------------------------------
     QJsonObject negative;

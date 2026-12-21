@@ -129,6 +129,10 @@ bool sellOne(const QString &dataDir, const QString &token, const QString &medici
     lines.append(line);
     QJsonObject extra;
     extra.insert(QStringLiteral("lines"), lines);
+    QJsonObject payment;
+    payment.insert(QStringLiteral("method"), QStringLiteral("cash"));
+    payment.insert(QStringLiteral("received_piasters"), 1000000);
+    extra.insert(QStringLiteral("payment"), payment);
     const QJsonObject posted = exchange(dataDir, token, QStringLiteral("post_sale"), extra, error);
     return posted.value(QStringLiteral("status")).toString() == QLatin1String("ok");
 }
