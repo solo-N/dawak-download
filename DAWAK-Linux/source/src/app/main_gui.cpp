@@ -6730,6 +6730,12 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
     // in, so those are columns too, read from the same record the panel shows.
     results->setHorizontalHeaderLabels({S("الاسم", "Name"), S("الهاتف", "Phone"),
                                         S("المشتريات", "Purchases"), S("آخر زيارة", "Last visit")});
+    // The three figure columns are centred, heading and cells alike. The name
+    // is a word, so its cells sit on the reading edge - and a centred heading
+    // over them pointed at the middle of a 427-pixel column, 165 pixels away
+    // from the names it named, in both languages.
+    if (auto *nameHeading = results->horizontalHeaderItem(0))
+        nameHeading->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     results->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     results->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
     results->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
@@ -6949,7 +6955,7 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
     panel->setVisible(false);
 
     auto showCustomer = [state, panelTitle, panelMeta, panelNote, name, phone, address, note,
-                         dataDir, accountLabel, accountAmount, chargeButton,
+                         dataDir, accountRow, accountLabel, accountAmount, chargeButton,
                          payButton](const QJsonObject &customer) {
         if (customer.isEmpty()) {
             state->customerId.clear();
@@ -6960,6 +6966,10 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
             phone->clear();
             address->clear();
             note->clear();
+            // Nothing to put on an account that does not exist yet: the row
+            // waits until the record is saved. Open on a new customer, an
+            // amount typed there was dropped by Save without a word.
+            accountRow->setVisible(false);
             accountLabel->setText(S("على الحساب: لا شيء", "On the account: nothing"));
             accountAmount->clear();
             chargeButton->setEnabled(false);
@@ -6967,6 +6977,7 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
             return;
         }
         {
+            accountRow->setVisible(true);
             // The account is what the entries say it is: a customer with none
             // has nothing on it, and says so rather than showing a zero.
             const int owed = customer.value(QStringLiteral("owed_piasters")).toInt();
@@ -6987,9 +6998,13 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
         // Each form is filled on its own, in its own language: "twice" carries
         // no count, so the money is that string's only placeholder. Chaining one
         // arg() pair across two languages put the count where the money goes.
+        // A customer who has bought nothing is told so once, under the
+        // "Recent purchases" heading that the sentence belongs to. Said here
+        // as well it was the same five words twice inside one card, 45 pixels
+        // apart.
         QString bought;
         if (sales == 0) {
-            bought = S("لا مشتريات بعد.", "No purchases yet.");
+            bought.clear();
         } else {
             const QString money = moneyText(purchased);
             if (g_lang == Lang::Arabic) {

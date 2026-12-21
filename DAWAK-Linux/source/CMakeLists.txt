@@ -3,7 +3,7 @@
 # on a command it never had.
 cmake_minimum_required(VERSION 3.19)
 
-project(dawak VERSION 0.1.7 LANGUAGES CXX)
+project(dawak VERSION 0.1.8 LANGUAGES CXX)
 
 # --- shared build settings, in one place -------------------------------------
 # Every target gets these through dawák_common_settings(); nothing sets its own.

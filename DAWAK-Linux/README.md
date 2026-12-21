@@ -2,53 +2,51 @@
 
 The pharmacy program for a Linux desktop. One file: download it, make it runnable, start it.
 
-## Latest: 0.1.7
+## Latest: 0.1.8
 
 Install the .deb. It is the one that works on a machine where the AppImage will
 not start, and it carries its own Qt so nothing else has to be installed.
 
-- DAWAK-Linux-0.1.7-x86_64.deb
-- 20626140 bytes
-- version 0.1.7, built from source a564bd1
-- sha256 5f352718badfbb247fe4beadc115bb37aff375f06f3f5d73e6ffc45548984852
+- DAWAK-Linux-0.1.8-x86_64.deb
+- 20626554 bytes
+- version 0.1.8, built from source 80be083
+- sha256 620d1fe5890cf49aba8d38939cc77d668e15c098ae3419e6c1370c162663ab89
 - needs a 64-bit x86 Linux with glibc 2.34 or newer (Ubuntu 22.04 or newer,
   Debian 12 or newer, Fedora 35 or newer) and a desktop session
 
-    sudo apt install ./DAWAK-Linux-0.1.7-x86_64.deb
+    sudo apt install ./DAWAK-Linux-0.1.8-x86_64.deb
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.7-x86_64.deb
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.8-x86_64.deb
 
 The AppImage is the same program in one file:
 
-- DAWAK-Linux-0.1.7-x86_64.AppImage
+- DAWAK-Linux-0.1.8-x86_64.AppImage
 - 26835448 bytes
-- sha256 1fdf5cfcb6438d6dfb703adbeeaa750a1813178f5840ca4d26b578e6b093676e
-- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.7-x86_64.AppImage --appimage-extract-and-run
+- sha256 1f759d952883bbcbf6010f9231a412d3c9a5ce70316c00fd69c7837ef7d358fb
+- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.8-x86_64.AppImage --appimage-extract-and-run
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.7-x86_64.AppImage
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.8-x86_64.AppImage
 
-What 0.1.7 is: the reports page, gone over the same way. Nothing was wrong with
-the figures; what was wrong was what the page said around them.
+What 0.1.8 is: the customers page, gone over the same way. Three faults, and
+the third one cost a figure.
 
-**A total with no name.** Purchases by supplier and stock value at cost printed
-a bare amount at the top of the report, with no word saying what it was. On a
-printout found in a drawer in March, a bare 400.00 on a supplier report reads as
-what he owes the supplier, when it is what he bought from them. Both now say
-what the figure is, the way the sales reports already did.
+**A heading that pointed at nothing.** The name column's heading was centred
+over a column more than four hundred pixels wide while the names sit on the
+reading edge, so in English the word "Name" sat 167 pixels away from the names
+it named, and 165 in Arabic. The three figure columns are centred, heading and
+cells alike, and they stay that way; the name heading now sits over its names.
 
-**A week that was not a week.** The weekly report's window started on a Tuesday
-while its rows are counted from Monday, so a shop with a sale in that first week
-would have printed six days of takings wearing a week's label, with a date under
-it that did not match the window above it. The window now starts on the Monday
-twelve weeks back, so every row is a whole week, and a note says the current
-week holds only what was sold up to today. The monthly report says the same
-about the current month.
+**The same sentence twice.** A customer who has bought nothing was told
+"لا مشتريات بعد" under the panel's title and again under the "Recent purchases"
+heading, 45 pixels apart. It is said once now, where the purchases would be.
 
-**A number in front of a singular.** The walk-in line under sales by customer
-said "2 فاتورة". It now counts the way the shop counts: "فاتورة واحدة",
-"فاتورتان", "3 فواتير", "11 فاتورة", and "1 sale", "3 sales" in English. It also
-says nothing at all when there are no walk-in sales, where it used to print a
-line of zero.
+**A money box that dropped the money.** On a customer who had not been saved
+yet, the amount box and the two buttons beside it - put the amount on the
+account, or record it as a payment - stood open but dead: the buttons do
+nothing until there is a record to put the money against. An amount typed there
+was thrown away by Save without a word, and the clerk was left believing the
+customer's account had been opened with it. The row now appears once the
+customer is saved, and Save is the last thing in the form.
 
 The program prints its own version and the source it was built from on the Help
 and support page, so the file he is running can be told from a later one by the
@@ -77,6 +75,7 @@ and installing a newer version leaves the shop's data where it is.
 
 ## Earlier builds, kept as they were published
 
+- 0.1.7: DAWAK-Linux-0.1.7-x86_64.deb (20626140 bytes, sha256 5f352718badfbb247fe4beadc115bb37aff375f06f3f5d73e6ffc45548984852) and DAWAK-Linux-0.1.7-x86_64.AppImage (26835448 bytes, sha256 1fdf5cfcb6438d6dfb703adbeeaa750a1813178f5840ca4d26b578e6b093676e), built from a564bd1
 - 0.1.6: DAWAK-Linux-0.1.6-x86_64.deb (20622512 bytes, sha256 c55c796167c454fd64ee06c0943924f430d38f16d78d25e41f68e5569d8056ee) and DAWAK-Linux-0.1.6-x86_64.AppImage (26835448 bytes, sha256 a0c5e6ef11a3d831a4798075336c6fb59dc3ffb0822743e24acc3df559b1a392), built from fa6ed86
 - 0.1.5: DAWAK-Linux-0.1.5-x86_64.deb (20618986 bytes, sha256 db2e99b1b6b8f5e82fc24ea7087a6a7ec756e9470581831e0daf82e357aa6a00) and DAWAK-Linux-0.1.5-x86_64.AppImage (26835448 bytes, sha256 d505aa45995805899646260d3b89da6491769f00e554f49a7606d8c936d90b02), built from c44910b
 - 0.1.4: DAWAK-Linux-0.1.4-x86_64.deb (20605560 bytes, sha256 6808fe11965418c8035f9510b85218120983c328e1c3a1d9cf96cdfd47839b85) and DAWAK-Linux-0.1.4-x86_64.AppImage (26819064 bytes, sha256 be74be922e66f9f4a4f88de1ed3ab259c194d22c83da627bce7a1b612923ce9e), built from 1b4a692
