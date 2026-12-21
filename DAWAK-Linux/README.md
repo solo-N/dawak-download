@@ -2,51 +2,64 @@
 
 The pharmacy program for a Linux desktop. One file: download it, make it runnable, start it.
 
-## Latest: 0.1.8
+## Latest: 0.1.9
 
 Install the .deb. It is the one that works on a machine where the AppImage will
 not start, and it carries its own Qt so nothing else has to be installed.
 
-- DAWAK-Linux-0.1.8-x86_64.deb
-- 20626554 bytes
-- version 0.1.8, built from source 80be083
-- sha256 620d1fe5890cf49aba8d38939cc77d668e15c098ae3419e6c1370c162663ab89
+- DAWAK-Linux-0.1.9-x86_64.deb
+- 20626372 bytes
+- version 0.1.9, built from source 374acbe
+- sha256 6c605a8009baf88fa1a59343ef3295c4a886ca714f8cf55eb298b47d0c090e3b
 - needs a 64-bit x86 Linux with glibc 2.34 or newer (Ubuntu 22.04 or newer,
   Debian 12 or newer, Fedora 35 or newer) and a desktop session
 
-    sudo apt install ./DAWAK-Linux-0.1.8-x86_64.deb
+    sudo apt install ./DAWAK-Linux-0.1.9-x86_64.deb
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.8-x86_64.deb
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.9-x86_64.deb
 
 The AppImage is the same program in one file:
 
-- DAWAK-Linux-0.1.8-x86_64.AppImage
+- DAWAK-Linux-0.1.9-x86_64.AppImage
 - 26835448 bytes
-- sha256 1f759d952883bbcbf6010f9231a412d3c9a5ce70316c00fd69c7837ef7d358fb
-- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.8-x86_64.AppImage --appimage-extract-and-run
+- sha256 643d6ba661aa4f7c7b410d7062a20f02d94b1a4540ff3c6ecb991c96f681da2a
+- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.9-x86_64.AppImage --appimage-extract-and-run
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.8-x86_64.AppImage
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.9-x86_64.AppImage
 
-What 0.1.8 is: the customers page, gone over the same way. Three faults, and
-the third one cost a figure.
+What 0.1.9 is: the products list, the stock list, the purchase orders and the
+supplier book, gone over the same way. Five faults, and the first one counted
+boxes that were not boxes.
 
-**A heading that pointed at nothing.** The name column's heading was centred
-over a column more than four hundred pixels wide while the names sit on the
-reading edge, so in English the word "Name" sat 167 pixels away from the names
-it named, and 165 in Arabic. The three figure columns are centred, heading and
-cells alike, and they stay that way; the name heading now sits over its names.
+**The stock list counted packs where the panel counted pieces.** A medicine
+whose pack size nobody has recorded showed "Pack 17, Piece 0" in the list, while
+the panel under the same list said "on the shelf: 17 pieces" and the stock take
+said "the program holds 17 pieces". One screen, two units, the same number: read
+from the list, seventeen boxes; on the shelf, seventeen strips. A pharmacist
+orders on that. A medicine with no pack factor now counts in pieces, the unit
+the panel and the stock take already use, and a medicine that does have a pack
+size still splits into whole packs and the loose pieces left over. The rule
+lives in one place, read by both the products list and the stock list, and a
+test reads it at every size from nothing to a thousand units.
 
-**The same sentence twice.** A customer who has bought nothing was told
-"لا مشتريات بعد" under the panel's title and again under the "Recent purchases"
-heading, 45 pixels apart. It is said once now, where the purchases would be.
+**Headings that pointed at the middle of a column.** The supplier heading in the
+purchase orders sat 102 pixels from the suppliers it named in English and 100 in
+Arabic; the supplier book, 142 and 140; the medicine list, 133 and 138. The
+figure columns are centred, heading and cells alike, and they stay that way. The
+name headings now sit over their names, on all four lists, measured at 0 to 3
+pixels in both languages.
 
-**A money box that dropped the money.** On a customer who had not been saved
-yet, the amount box and the two buttons beside it - put the amount on the
-account, or record it as a payment - stood open but dead: the buttons do
-nothing until there is a record to put the money against. An amount typed there
-was thrown away by Save without a word, and the clerk was left believing the
-customer's account had been opened with it. The row now appears once the
-customer is saved, and Save is the last thing in the form.
+**A blank where the program says a dash.** A supplier with no phone number left
+an empty cell, which reads as something that failed to draw. It shows the same
+dash the program uses for every other value nobody has recorded.
+
+**Money without saying which money.** The purchase total and the supplier's owed
+column printed "400.00". They say "Total (EGP)" and "Owed (EGP)" in the heading,
+the way the rest of the program already labels its money.
+
+**A field named only in a placeholder.** The price-label count on the stock page
+showed a bare "12" beside the print button, because the field's name disappeared
+the moment a figure was typed into it. The name is on screen now.
 
 The program prints its own version and the source it was built from on the Help
 and support page, so the file he is running can be told from a later one by the
@@ -75,6 +88,7 @@ and installing a newer version leaves the shop's data where it is.
 
 ## Earlier builds, kept as they were published
 
+- 0.1.8: DAWAK-Linux-0.1.8-x86_64.deb (20626554 bytes, sha256 620d1fe5890cf49aba8d38939cc77d668e15c098ae3419e6c1370c162663ab89) and DAWAK-Linux-0.1.8-x86_64.AppImage (26835448 bytes, sha256 1f759d952883bbcbf6010f9231a412d3c9a5ce70316c00fd69c7837ef7d358fb), built from 80be083
 - 0.1.7: DAWAK-Linux-0.1.7-x86_64.deb (20626140 bytes, sha256 5f352718badfbb247fe4beadc115bb37aff375f06f3f5d73e6ffc45548984852) and DAWAK-Linux-0.1.7-x86_64.AppImage (26835448 bytes, sha256 1fdf5cfcb6438d6dfb703adbeeaa750a1813178f5840ca4d26b578e6b093676e), built from a564bd1
 - 0.1.6: DAWAK-Linux-0.1.6-x86_64.deb (20622512 bytes, sha256 c55c796167c454fd64ee06c0943924f430d38f16d78d25e41f68e5569d8056ee) and DAWAK-Linux-0.1.6-x86_64.AppImage (26835448 bytes, sha256 a0c5e6ef11a3d831a4798075336c6fb59dc3ffb0822743e24acc3df559b1a392), built from fa6ed86
 - 0.1.5: DAWAK-Linux-0.1.5-x86_64.deb (20618986 bytes, sha256 db2e99b1b6b8f5e82fc24ea7087a6a7ec756e9470581831e0daf82e357aa6a00) and DAWAK-Linux-0.1.5-x86_64.AppImage (26835448 bytes, sha256 d505aa45995805899646260d3b89da6491769f00e554f49a7606d8c936d90b02), built from c44910b

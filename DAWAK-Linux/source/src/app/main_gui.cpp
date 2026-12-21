@@ -18,6 +18,7 @@
 #include "dawak/domain/version_info.h"
 #include "dawak/shared/cards.h"
 #include "dawak/shared/counts.h"
+#include "dawak/shared/grid_units.h"
 #include "dawak/shared/service_client.h"
 #include "dawak/shared/service_protocol.h"
 #include "ui_metrics.h"
@@ -5436,15 +5437,17 @@ public:
     const CatalogueRow &rowAt(int row) const { return m_rows.at(row); }
 
     // The shelf count split the way the column shows it: whole packs first, the
-    // loose pieces after them. A medicine with no pack factor has no pieces to
-    // show, and its count sits in the packs cell alone.
+    // loose pieces after them. A medicine with no pack factor has no packs to
+    // show: its count is pieces, the same unit the shelf line and the stock
+    // take under the list count in. The rule itself lives in the shared header
+    // so the two screens and the test cannot drift apart.
     static int packCount(const CatalogueRow &row)
     {
-        return row.packFactor > 1 ? row.onHand / row.packFactor : row.onHand;
+        return dawak::shared::packUnits(row.packFactor, row.onHand);
     }
     static int pieceCount(const CatalogueRow &row)
     {
-        return row.packFactor > 1 ? row.onHand % row.packFactor : 0;
+        return dawak::shared::pieceUnits(row.packFactor, row.onHand);
     }
 
     QVariant data(const QModelIndex &index, int role) const override
@@ -5521,8 +5524,15 @@ public:
             }
             return {};
         }
-        if (role == Qt::TextAlignmentRole)
+        if (role == Qt::TextAlignmentRole) {
+            // The item name is a word, so its cells sit on the reading edge and
+            // its heading sits over them. A centred heading over a left-aligned
+            // name pointed at the middle of the column: 133 pixels from the name
+            // in English, 138 in Arabic.
+            if (section == NameColumn)
+                return int(Qt::AlignLeft | Qt::AlignVCenter);
             return int(Qt::AlignCenter);
+        }
         return {};
     }
 
@@ -5552,6 +5562,21 @@ QString pieceCountText(int count)
     if (g_lang == Lang::Arabic)
         return dawak::shared::arabicCount(count, "قطعة واحدة", "قطعتان", "قطع", "قطعة");
     return dawak::shared::englishCount(count, "piece", "pieces");
+}
+
+// A heading over a column of names, put where the names are.
+//
+// Every list in the program has one word column and a row of figures after it.
+// The figures are centred, heading and cells alike, and that reads well. A name
+// is a word, so its cells sit on the reading edge - and a centred heading over
+// them points at the middle of the column instead of at the names. In the
+// customer book that was 167 pixels in English and 165 in Arabic; in the
+// purchase orders it was 102 and 100. One call per list, so the next list
+// cannot be built with the same mismatch.
+void alignNameHeading(QTableWidget *table, int column)
+{
+    if (auto *heading = table->horizontalHeaderItem(column))
+        heading->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 }
 
 QStringList quantitySubCellLabels(bool withBatches)
@@ -6261,11 +6286,16 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
     // Price labels: the shelf's own name, price and barcode, printed on a sheet
     // the shop puts on the boxes. The count is how many labels, not how many
     // units: one label per box is the usual thing.
+    //
+    // The field carries its name on screen and not only as a placeholder: the
+    // placeholder goes when the figure goes in, and a bare "12" beside a print
+    // button says nothing about what the twelve counts.
     auto *labelRow = new QWidget;
     auto *labelLayout = new QHBoxLayout;
     labelLayout->setContentsMargins(0, 0, 0, 0);
     labelLayout->setSpacing(8);
     labelRow->setLayout(labelLayout);
+    auto *labelCaption = makeLabel(S("عدد البطاقات", "Number of labels"), small, kMuted);
     auto *labelCopies = formField(body, S("عدد البطاقات", "Number of labels"));
     labelCopies->setText(QStringLiteral("12"));
     labelCopies->setMinimumWidth(140);
@@ -6280,6 +6310,7 @@ QWidget *buildInventory(const QFont &heading, const QFont &body, const QFont &sm
                        "QPushButton:disabled { color: #9AA3AF; border-color: #C9CFD6; }")
             .arg(kAccent.name()));
     labelButton->setEnabled(false);
+    labelLayout->addWidget(labelCaption, 0);
     labelLayout->addWidget(labelCopies, 0);
     labelLayout->addWidget(labelButton, 0);
     labelLayout->addStretch(1);
@@ -6734,8 +6765,7 @@ QWidget *buildCustomers(const QFont &heading, const QFont &body, const QFont &sm
     // is a word, so its cells sit on the reading edge - and a centred heading
     // over them pointed at the middle of a 427-pixel column, 165 pixels away
     // from the names it named, in both languages.
-    if (auto *nameHeading = results->horizontalHeaderItem(0))
-        nameHeading->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    alignNameHeading(results, 0);
     results->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     results->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
     results->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
@@ -11980,7 +12010,10 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
     // nobody has priced it yet must not read as a debt that is settled.
     results->setHorizontalHeaderLabels(
         {S("المورد", "Supplier"), S("الهاتف", "Phone"), S("الشروط", "Terms"),
-         S("المستحق", "Owed"), S("بلا سعر", "Unpriced")});
+         S("المستحق (ج.م)", "Owed (EGP)"), S("بلا سعر", "Unpriced")});
+    // The supplier is a name: its heading sits over the names, not in the middle
+    // of a column stretched to fill the window.
+    alignNameHeading(results, 0);
     for (int column = 0; column < 5; ++column)
         results->horizontalHeader()->setSectionResizeMode(
             column, column == 0 ? QHeaderView::Stretch : QHeaderView::Fixed);
@@ -12296,7 +12329,9 @@ QWidget *buildSuppliers(const QFont &heading, const QFont &body, const QFont &sm
             nameItem->setData(Qt::UserRole, supplier);
             results->setItem(row, 0, nameItem);
             auto *phoneItem = new QTableWidgetItem(
-                ltrIsolate(supplier.value(QStringLiteral("phone")).toString()));
+                supplier.value(QStringLiteral("phone")).toString().isEmpty()
+                    ? QStringLiteral("—")
+                    : ltrIsolate(supplier.value(QStringLiteral("phone")).toString()));
             phoneItem->setTextAlignment(Qt::AlignCenter);
             results->setItem(row, 1, phoneItem);
             auto *termsItem = new QTableWidgetItem(supplierTermsText(
@@ -12595,6 +12630,8 @@ void showPurchaseForm(QWidget *parent, const QFont &heading, const QFont &body,
     table->setHorizontalHeaderLabels({S("الدواء", "Medicine"), S("الكمية", "Qty"),
                                       S("سعر الوحدة", "Unit cost"), S("التشغيلة", "Batch"),
                                       S("الصلاحية", "Expiry"), S("الإجمالي", "Total")});
+    // The medicine is a name: its heading sits over the names.
+    alignNameHeading(table, 0);
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     for (int column = 1; column < 6; ++column)
         table->horizontalHeader()->setSectionResizeMode(column, QHeaderView::Fixed);
@@ -13021,8 +13058,11 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
     // Whether the money moved is a column, not a footnote: a shop reading its
     // orders is asking which of them it still owes for.
     results->setHorizontalHeaderLabels({S("المورد", "Supplier"), S("التاريخ", "Date"),
-                                        S("الأسطر", "Lines"), S("الإجمالي", "Total"),
+                                        S("الأسطر", "Lines"), S("الإجمالي (ج.م)", "Total (EGP)"),
                                         S("الدفع", "Payment"), S("الحالة", "Status")});
+    // The supplier is a name: its heading sits over the names, not in the middle
+    // of a column stretched to fill the window.
+    alignNameHeading(results, 0);
     results->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     for (int column = 1; column < 6; ++column)
         results->horizontalHeader()->setSectionResizeMode(column, QHeaderView::Fixed);
@@ -15453,6 +15493,8 @@ QWidget *buildDelivery(const QFont &heading, const QFont &body, const QFont &sma
     lineTable->setFont(body);
     lineTable->setHorizontalHeaderLabels(
         {S("الدواء", "Medicine"), S("الكمية", "Qty"), S("الإجمالي", "Total")});
+    // The medicine is a name: its heading sits over the names.
+    alignNameHeading(lineTable, 0);
     lineTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     lineTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
     lineTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
@@ -16113,6 +16155,8 @@ QWidget *buildEmployees(const QFont &heading, const QFont &body, const QFont &sm
     table->setFont(body);
     table->setHorizontalHeaderLabels({S("الاسم", "Name"), S("الهاتف", "Phone"),
                                        S("الدور", "Role"), S("الحالة", "Status")});
+    // The name heading sits over the names.
+    alignNameHeading(table, 0);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     table->horizontalHeader()->setFixedHeight(34);
     table->verticalHeader()->hide();

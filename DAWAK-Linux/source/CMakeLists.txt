@@ -3,7 +3,7 @@
 # on a command it never had.
 cmake_minimum_required(VERSION 3.19)
 
-project(dawak VERSION 0.1.8 LANGUAGES CXX)
+project(dawak VERSION 0.1.9 LANGUAGES CXX)
 
 # --- shared build settings, in one place -------------------------------------
 # Every target gets these through dawák_common_settings(); nothing sets its own.
@@ -208,6 +208,16 @@ if(BUILD_TESTING)
     target_link_libraries(counts_test PRIVATE Qt5::Core)
     dawak_common_settings(counts_test)
     add_test(NAME wording.counts COMMAND counts_test)
+
+    # The two cells of the quantity column, read where they are decided. The
+    # stock list once showed "Pack 17, Piece 0" over a panel that said "on the
+    # shelf: 17 pieces" for the same medicine.
+    add_executable(grid_units_test tests/unit/grid_units_test.cpp)
+    target_include_directories(grid_units_test PRIVATE
+                               "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                               "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    dawak_common_settings(grid_units_test)
+    add_test(NAME grid.units COMMAND grid_units_test)
 
     # Printing, checked where it can be checked: the dots and the bytes, on a
     # machine with no printer and no Windows.
