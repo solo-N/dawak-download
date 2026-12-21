@@ -13159,6 +13159,9 @@ QWidget *buildPurchasing(const QFont &heading, const QFont &body, const QFont &s
     lineTable->setHorizontalHeaderLabels({S("الدواء", "Medicine"), S("الكمية", "Qty"),
                                           S("سعر الوحدة", "Unit cost"), S("التشغيلة", "Batch"),
                                           S("الصلاحية", "Expiry")});
+    // The Medicine heading goes over the medicines, like every other list: it
+    // was centred 152 pixels away from the names it headed in English.
+    alignNameHeading(lineTable, 0);
     lineTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     for (int column = 1; column < 5; ++column)
         lineTable->horizontalHeader()->setSectionResizeMode(column, QHeaderView::Fixed);
@@ -15049,6 +15052,10 @@ QWidget *buildReports(const QFont &heading, const QFont &body, const QFont &smal
         table->setColumnCount(view.columns.size());
         if (!view.columns.isEmpty()) {
             table->setHorizontalHeaderLabels(view.columns);
+            // The first column's cells are words on the reading edge, so its
+            // heading goes there too. Centred, it pointed at the middle of a
+            // column of names, which is the same fault the lists had.
+            alignNameHeading(table, 0);
             for (int column = 0; column < view.columns.size(); ++column)
                 table->horizontalHeader()->setSectionResizeMode(column, QHeaderView::Stretch);
         }
@@ -16294,7 +16301,11 @@ QWidget *buildEmployees(const QFont &heading, const QFont &body, const QFont &sm
             for (int col = 0; col < cells.size(); ++col) {
                 auto *item = new QTableWidgetItem(cells.at(col));
                 item->setData(Qt::UserRole, id);
-                item->setTextAlignment(Qt::AlignCenter);
+                // The name sits on the reading edge like every other name in the
+                // program, and its heading is there with it; the figures are
+                // centred. Centred too, the name was 59 pixels from its heading.
+                if (col > 0)
+                    item->setTextAlignment(Qt::AlignCenter);
                 table->setItem(row, col, item);
             }
             if (id == state->selected) table->selectRow(row);

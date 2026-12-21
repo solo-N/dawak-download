@@ -1,39 +1,40 @@
-## Latest: 0.1.10
+## Latest: 0.1.11
 
 Install the .deb. It is the one that works on a machine where the AppImage will
 not start, and it carries its own Qt so nothing else has to be installed.
 
-- DAWAK-Linux-0.1.10-x86_64.deb
-- 20628586 bytes
-- version 0.1.10, built from source 17c6c50
-- sha256 82673a8f601a2251fd1f6470252b64765b0782b2b8648ba925f8505a5b93f403
+- DAWAK-Linux-0.1.11-amd64.deb
+- 20626744 bytes
+- version 0.1.11, built from source 161ceaa
+- sha256 f5e79a3626f8996b0865e04da927c6c26606cce669ee47d748567e41d85c3b42
 - needs a 64-bit x86 Linux with glibc 2.34 or newer (Ubuntu 22.04 or newer,
   Debian 12 or newer, Fedora 35 or newer) and a desktop session
 
-    sudo apt install ./DAWAK-Linux-0.1.10-x86_64.deb
+    sudo apt install ./DAWAK-Linux-0.1.11-amd64.deb
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.10-x86_64.deb
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.11-amd64.deb
 
 The AppImage is the same program in one file:
 
-- DAWAK-Linux-0.1.10-x86_64.AppImage
-- 26839544 bytes
-- sha256 7a68103c66db0d1a5a6850fe5ddfd8e1a59c381e697fa44e0386296dd68efc15
-- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.10-x86_64.AppImage --appimage-extract-and-run
+- DAWAK-Linux-0.1.11-x86_64.AppImage
+- 26835448 bytes
+- sha256 11f7f90a8a62f885cb2f553c83fb2b9f2c64c854e66daac784ed427b7d1ec457
+- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.11-x86_64.AppImage --appimage-extract-and-run
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.10-x86_64.AppImage
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.11-x86_64.AppImage
 
-What 0.1.10 is: one fault, on the screen that reads a supplier's price file.
+What 0.1.11 is: three lists where a column heading sat away from the words under
+it, in both languages.
 
-**A price difference the pharmacist could not act on.** The preview counted the
-rows whose price in the file is not the price in the catalogue and said only
-"their price in the file differs from yours: 1". It knew which medicine, and it
-did not say. Each line now carries the medicine's name, and under it the two
-prices, yours and the file's, so the pharmacist can see which medicine is about
-to keep an old price. A medicine with no price recorded says "not recorded" on
-the side that has none. The name sits on its own line and the two figures on the
-next, because one line holding an Arabic name and an English sentence puts the
-colon and the numbers on the wrong sides of each other.
+**A heading that did not stand over its column.** In the lines of a purchase
+order, the Medicine heading was centred over the whole table while the medicine
+names sat at the left edge of their column; at 1024 px it stood 180 px to the
+right of the medicines it named. The first column of the shared report tables
+(best sellers and the rest) and the names in the staff list had the same fault.
+All three now left-align the name column's heading with the names, through one
+rule in the shared table, and the number columns stay centred. Measured against
+the running program in both languages: purchase lines 3 px apart in English and
+4 px in Arabic, reports 3 px and 0 px, staff list 3 px and 3 px.
 
 ## Why the .deb exists at all
 
@@ -44,7 +45,7 @@ it starts from the applications menu.
 Install it, then start **DAWAK** from the applications menu, or type `dawak` in
 a terminal:
 
-    sudo apt install ./DAWAK-Linux-0.1.10-x86_64.deb
+    sudo apt install ./DAWAK-Linux-0.1.11-amd64.deb
 
 `apt install` rather than `dpkg -i`, so the system libraries it needs are
 fetched in the same step. It carries its own Qt, so no Qt has to be installed,
@@ -56,6 +57,7 @@ in the program's folder, so the program can live wherever the system puts it,
 and installing a newer version leaves the shop's data where it is.
 
 ## Earlier builds, kept as they were published
+- 0.1.10: DAWAK-Linux-0.1.10-x86_64.deb (20628586 bytes, sha256 82673a8f601a2251fd1f6470252b64765b0782b2b8648ba925f8505a5b93f403) and DAWAK-Linux-0.1.10-x86_64.AppImage (26839544 bytes, sha256 7a68103c66db0d1a5a6850fe5ddfd8e1a59c381e697fa44e0386296dd68efc15), built from 17c6c50
 
 - 0.1.9: DAWAK-Linux-0.1.9-x86_64.deb (20626372 bytes, sha256 6c605a8009baf88fa1a59343ef3295c4a886ca714f8cf55eb298b47d0c090e3b) and DAWAK-Linux-0.1.9-x86_64.AppImage (26835448 bytes, sha256 643d6ba661aa4f7c7b410d7062a20f02d94b1a4540ff3c6ecb991c96f681da2a), built from 374acbe
 - 0.1.8: DAWAK-Linux-0.1.8-x86_64.deb (20626554 bytes, sha256 620d1fe5890cf49aba8d38939cc77d668e15c098ae3419e6c1370c162663ab89) and DAWAK-Linux-0.1.8-x86_64.AppImage (26835448 bytes, sha256 1f759d952883bbcbf6010f9231a412d3c9a5ce70316c00fd69c7837ef7d358fb), built from 80be083
