@@ -182,10 +182,38 @@ QString backupFolder(const QJsonObject &request)
 bool openDatabase()
 {
     const QString path = QDir(g_dataDir).filePath(QStringLiteral("dawak.db"));
+    // A folder that cannot be written is the first thing to say, and it is not
+    // the same fault as a database that cannot be read: one is about the
+    // machine, the other about the file. Each leaves its own reason for the
+    // window to show, because a shop told the wrong one chases the wrong thing.
+    if (!QDir().mkpath(g_dataDir)) {
+        const QString detail = QStringLiteral("cannot make %1").arg(g_dataDir);
+        logLine(QStringLiteral("FATAL %1").arg(detail));
+        dawak::shared::writeServiceFailure(g_dataDir, QStringLiteral("folder-unwritable"), detail);
+        return false;
+    }
+    {
+        QFile probe(QDir(g_dataDir).filePath(QStringLiteral("write.probe")));
+        const bool writable = probe.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        if (writable) {
+            probe.close();
+            probe.remove();
+        }
+        if (!writable) {
+            const QString detail =
+                QStringLiteral("cannot write in %1: %2").arg(g_dataDir, probe.errorString());
+            logLine(QStringLiteral("FATAL %1").arg(detail));
+            dawak::shared::writeServiceFailure(g_dataDir, QStringLiteral("folder-unwritable"),
+                                              detail);
+            return false;
+        }
+    }
     QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("dawak-writable"));
     db.setDatabaseName(path);
     if (!db.open()) {
-        logLine(QStringLiteral("FATAL cannot open the database: %1").arg(db.lastError().text()));
+        const QString detail = db.lastError().text();
+        logLine(QStringLiteral("FATAL cannot open the database: %1").arg(detail));
+        dawak::shared::writeServiceFailure(g_dataDir, QStringLiteral("database-unreadable"), detail);
         return false;
     }
     // Migration 15: a purchase line is allowed to carry no price.
@@ -266,9 +294,18 @@ bool openDatabase()
         if (pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL")) && pragma.next())
             mode = pragma.value(0).toString();
         if (mode.compare(QStringLiteral("wal"), Qt::CaseInsensitive) != 0) {
+            const QString detail = mode.isEmpty() ? pragma.lastError().text() : mode;
             logLine(QStringLiteral("FATAL the database would not take the write-ahead log (%1); "
                                    "refusing to open a database that cannot survive a power cut")
-                        .arg(mode.isEmpty() ? pragma.lastError().text() : mode));
+                        .arg(detail));
+            // A file that is not a database at all fails here first, and saying
+            // "the database is unreadable" is the truth about it: the shop's
+            // file is damaged, not its disk.
+            const bool notADatabase = detail.contains(QStringLiteral("not a database"));
+            dawak::shared::writeServiceFailure(
+                g_dataDir,
+                notADatabase ? QStringLiteral("database-unreadable") : QStringLiteral("wal-refused"),
+                detail);
             return false;
         }
     }
@@ -1378,6 +1415,8 @@ bool openDatabase()
         db.rollback();
         return false;
     }
+    // This start worked, so the reason the last one failed is no longer true.
+    dawak::shared::clearServiceFailure(g_dataDir);
     logLine(QStringLiteral("database open for writing at %1, schema version %2, this process is "
                            "the only writer")
                 .arg(QFileInfo(path).absoluteFilePath())

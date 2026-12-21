@@ -32,4 +32,35 @@ QString defaultDataFolder()
     return QDir(base).filePath(QStringLiteral("DAWAK"));
 }
 
+QString legacyDataFolder()
+{
+    QString base = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (base.isEmpty())
+        base = QDir::homePath();
+    const QString old = QDir(base).filePath(QStringLiteral("dawak"));
+    if (QFileInfo::exists(QDir(old).filePath(QStringLiteral("dawak.db"))))
+        return old;
+    return QString();
+}
+
+DataFolderDecision decideDataFolder(const QString &chosen, const QString &legacy,
+                                    LegacyFolderAnswer answer)
+{
+    DataFolderDecision decision;
+    decision.folder = chosen;
+    decision.legacyFolder = legacy;
+    // Nothing to ask about: no older folder, or the folder the program chose
+    // already holds a shop - a program with a database does not go looking for
+    // another one.
+    if (legacy.trimmed().isEmpty())
+        return decision;
+    if (QFileInfo::exists(QDir(chosen).filePath(QStringLiteral("dawak.db"))))
+        return decision;
+    if (answer == LegacyFolderAnswer::OpenIt)
+        decision.folder = legacy;
+    else if (answer == LegacyFolderAnswer::NotAsked)
+        decision.ask = true;
+    return decision;
+}
+
 } // namespace dawak

@@ -22,6 +22,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QDateTime>
 #include <QString>
 
 namespace dawak::shared {
@@ -123,6 +124,62 @@ inline bool writesData(const QString &command)
             return true;
     }
     return false;
+}
+
+// Why the data service would not start, written where the window can read it.
+//
+// A service that cannot open the shop's database exits, and the window it
+// belongs to then knows only that nothing answered. "Nothing answered" is the
+// same sentence for a database that is corrupt, a folder that cannot be
+// written, and a machine that is out of disk - and a shop told the wrong one
+// chases the wrong thing. So the service leaves its reason in a file beside the
+// token, and removes it when it starts cleanly.
+struct ServiceFailure
+{
+    bool present = false;
+    QString code;   // folder-unwritable, database-unreadable, wal-refused
+    QString detail; // what the system said, for the log and for support
+};
+
+inline QString failurePathFor(const QString &dataDir)
+{
+    return QDir(dataDir).filePath(QStringLiteral("service.failure"));
+}
+
+inline void writeServiceFailure(const QString &dataDir, const QString &code, const QString &detail)
+{
+    QFile file(failurePathFor(dataDir));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return;
+    QJsonObject object;
+    object.insert(QStringLiteral("code"), code);
+    object.insert(QStringLiteral("detail"), detail);
+    object.insert(QStringLiteral("at"),
+                  QDateTime::currentDateTime().toString(Qt::ISODate));
+    file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+    file.close();
+}
+
+inline void clearServiceFailure(const QString &dataDir)
+{
+    QFile::remove(failurePathFor(dataDir));
+}
+
+inline ServiceFailure readServiceFailure(const QString &dataDir)
+{
+    ServiceFailure failure;
+    QFile file(failurePathFor(dataDir));
+    if (!file.open(QIODevice::ReadOnly))
+        return failure;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    file.close();
+    if (!document.isObject())
+        return failure;
+    const QJsonObject object = document.object();
+    failure.present = true;
+    failure.code = object.value(QStringLiteral("code")).toString();
+    failure.detail = object.value(QStringLiteral("detail")).toString();
+    return failure;
 }
 
 inline QByteArray makeRequest(const QString &token, const QString &command,

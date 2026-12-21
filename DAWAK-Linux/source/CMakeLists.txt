@@ -3,7 +3,7 @@
 # on a command it never had.
 cmake_minimum_required(VERSION 3.19)
 
-project(dawak VERSION 0.1.3 LANGUAGES CXX)
+project(dawak VERSION 0.1.4 LANGUAGES CXX)
 
 # --- shared build settings, in one place -------------------------------------
 # Every target gets these through dawák_common_settings(); nothing sets its own.
@@ -186,6 +186,14 @@ if(BUILD_TESTING)
     dawak_common_settings(domain_version_test)
     add_test(NAME domain.version COMMAND domain_version_test)
 
+    # Which folder the shop's data comes from when an older AppImage left one.
+    add_executable(data_folder_test tests/unit/data_folder_test.cpp
+                                   src/data_location.cpp)
+    target_include_directories(data_folder_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(data_folder_test PRIVATE Qt5::Core)
+    dawak_common_settings(data_folder_test)
+    add_test(NAME data.folder COMMAND data_folder_test)
+
     add_executable(cards_test tests/unit/cards_test.cpp)
     target_include_directories(cards_test PRIVATE
                                ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -300,6 +308,18 @@ if(BUILD_TESTING)
     set_tests_properties(service.integrity PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
         TIMEOUT 180)
+
+    # Why the data service would not start: a damaged database and a folder it
+    # cannot write are different faults and must not read the same.
+    add_executable(startup_failure_test tests/integration/startup_failure_test.cpp)
+    target_include_directories(startup_failure_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(startup_failure_test PRIVATE Qt5::Core Qt5::Network)
+    dawak_common_settings(startup_failure_test)
+    add_test(NAME service.startup_failure
+             COMMAND startup_failure_test
+                     --service $<TARGET_FILE:dawak_data>
+                     --work ${CMAKE_CURRENT_BINARY_DIR}/service-startup-failure)
+    set_tests_properties(service.startup_failure PROPERTIES TIMEOUT 180)
 
     add_executable(service_boundary_test tests/integration/service_boundary_test.cpp)
     target_include_directories(service_boundary_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")

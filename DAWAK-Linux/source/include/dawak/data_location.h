@@ -22,4 +22,37 @@ namespace dawak {
 //      database into whatever folder happened to be current.
 QString defaultDataFolder();
 
+// The folder an older AppImage wrote to, when it exists.
+//
+// The AppImage's launcher used to name the folder itself, in lower case
+// (~/.local/share/dawak), while the installed program names it DAWAK. So a shop
+// that used the AppImage has its data one folder away from the one the installed
+// program opens, and opening the wrong one looks like a shop that lost its
+// records. This returns that folder when it holds a database, and an empty
+// string when it does not - the question is only ever asked when there is
+// something to open.
+QString legacyDataFolder();
+
+// What the shop was asked, and what it said.
+enum class LegacyFolderAnswer
+{
+    NotAsked,
+    OpenIt,   // use the old folder's shop
+    KeepNew,  // leave it alone; the program keeps the folder it chose
+};
+
+struct DataFolderDecision
+{
+    QString folder;       // where the program should look
+    bool ask = false;     // whether the question has to be put to the shop
+    QString legacyFolder; // the folder the question is about
+};
+
+// The folder to use, and whether the shop has to be asked first. Pure, so a
+// test can run every answer without a screen: an older folder is only ever
+// opened when the shop says yes, and a "no" is remembered rather than asked
+// again on every start.
+DataFolderDecision decideDataFolder(const QString &chosen, const QString &legacy,
+                                    LegacyFolderAnswer answer);
+
 } // namespace dawak

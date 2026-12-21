@@ -38,6 +38,7 @@
 #include <QFile>
 #include <QUuid>
 #include <QDesktopServices>
+#include <QScreen>
 #include <QFileInfo>
 #include <QFont>
 #include <QFontDatabase>
@@ -3626,6 +3627,19 @@ QImage renderInvoicePreview(const QJsonObject &sale, const QJsonObject &customer
     drawInvoice(painter, widthPx, sale, customer, baseFont, design);
     painter.end();
     return sheet;
+}
+
+// Whether the command line carries this flag at all, as opposed to carrying a
+// value for it. A folder named on the command line is a decision the shop
+// already made, and the program does not ask a question about it.
+bool argumentGiven(int argc, char **argv, const QString &flag)
+{
+    for (int i = 1; i < argc; ++i) {
+        const QString arg = QString::fromUtf8(argv[i]);
+        if (arg == flag || arg.startsWith(flag + QLatin1Char('=')))
+            return true;
+    }
+    return false;
 }
 
 QString argumentValue(int argc, char **argv, const QString &flag, const QString &fallback)
@@ -10688,8 +10702,16 @@ void showMedicineForm(QWidget *parent, const QFont &heading, const QFont &body, 
                              return;
                          }
                          forgetRequestKey(QStringLiteral("medicine_save"));
-                         dialog->accept();
-                         onSaved();
+                         // The form says it saved before it goes. A form that
+                         // closes on success and leaves the page behind it
+                         // unchanged is a form the cashier saves twice.
+                         note->setText(S("حُفظ الدواء.", "The medicine was saved."));
+                         note->setStyleSheet(QStringLiteral("color: #177245;"
+                                                            " background: transparent;"));
+                         QTimer::singleShot(700, dialog, [dialog, onSaved]() {
+                             dialog->accept();
+                             onSaved();
+                         });
                      });
     dialog->resize(760, dialog->sizeHint().height());
     if (window) {
@@ -13289,7 +13311,7 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
     // the weight; a block of colour behind them would shout every figure the
     // same way and the eye would have nothing to compare.
     auto moneyCard = [](const QString &label, const QColor &mark, QLabel **valueOut,
-                        QLabel **noteOut) {
+                        QLabel **noteOut, QLabel **captionOut) {
         auto *box = preview::card();
         auto *boxLayout = new QVBoxLayout;
         boxLayout->setContentsMargins(14, 10, 14, 10);
@@ -13302,7 +13324,10 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
             auto *dot = preview::text(QStringLiteral("\u25CF"), preview::face(9), mark);
             head->addWidget(dot, 0);
         }
-        head->addWidget(preview::text(label, preview::face(12), preview::kMutedText), 0);
+        auto *caption = preview::text(label, preview::face(12), preview::kMutedText);
+        head->addWidget(caption, 0);
+        if (captionOut)
+            *captionOut = caption;
         head->addStretch(1);
         boxLayout->addLayout(head);
         auto *valueLabel = preview::text(
@@ -13317,8 +13342,13 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
         *noteOut = noteLabel;
         return box;
     };
-    cards->addWidget(moneyCard(S("دخل اليوم", "Money in today"), preview::kGreenText, &inValue, &inNote), 1);
-    cards->addWidget(moneyCard(S("خرج اليوم", "Money out today"), preview::kAmberText, &outValue, &outNote), 1);
+    QLabel *inCaption = nullptr;
+    QLabel *outCaption = nullptr;
+    QLabel *cashCaption = nullptr;
+    cards->addWidget(moneyCard(S("دخل اليوم", "Money in today"), preview::kGreenText, &inValue,
+                               &inNote, &inCaption), 1);
+    cards->addWidget(moneyCard(S("خرج اليوم", "Money out today"), preview::kAmberText, &outValue,
+                               &outNote, &outCaption), 1);
     // Not the drawer. The figure below is every sale the program holds less
     // every purchase and expense, and it cannot be the cash in the drawer: a
     // card sale never reaches the drawer, and a bill taken on account leaves it
@@ -13326,7 +13356,7 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
     // The label says what the number is, and the note says what is counted in
     // it, so nobody hands a drawer count to a supplier against it.
     cards->addWidget(moneyCard(S("الداخل ناقص الخارج", "Money in less money out"), QColor(),
-                               &cashValue, &cashNote), 1);
+                               &cashValue, &cashNote, &cashCaption), 1);
     layout->addLayout(cards);
 
     auto *monthLine = makeLabel(QString(), small, kMuted);
@@ -13765,12 +13795,26 @@ QWidget *buildFinance(const QFont &heading, const QFont &body, const QFont &smal
     // Settings or from what it counted at the close before this one, and the
     // program says which in words under the number.
     auto showClose = [expectedLabel, expectedNote, takingsLine, counted, closeButton, countRow,
-                      closeLine, closeDayLabel, closeRow](const QJsonObject &reply) {
+                      closeLine, closeDayLabel, closeRow, inCaption, outCaption,
+                      cashCaption](const QJsonObject &reply) {
         const QJsonObject previewFigures = reply.value(QStringLiteral("preview")).toObject();
         const QJsonObject closed = reply.value(QStringLiteral("closed")).toObject();
         const QString day = previewFigures.value(QStringLiteral("day")).toString();
         if (!day.isEmpty())
             closeDayLabel->setText(day);
+        // The three figures at the top are today's, live. Once the day is
+        // closed they are no longer the figures the shop signed off - a sale
+        // voided the next morning moves them - and a page that does not say so
+        // lets an open day be read as the closed one. The caption carries it,
+        // so the number itself is untouched.
+        const QString closedMark =
+            closed.isEmpty() ? QString() : S(" · أُغلق اليوم", " · day closed");
+        if (inCaption)
+            inCaption->setText(S("دخل اليوم", "Money in today") + closedMark);
+        if (outCaption)
+            outCaption->setText(S("خرج اليوم", "Money out today") + closedMark);
+        if (cashCaption)
+            cashCaption->setText(S("الداخل ناقص الخارج", "Money in less money out") + closedMark);
         const int expected = previewFigures.value(QStringLiteral("expected_cash_piasters")).toInt();
         expectedLabel->setText(S("المتوقع في الدرج: ", "Expected in the drawer: ")
                                + moneyText(expected) + currencyWord());
@@ -15993,6 +16037,19 @@ QWidget *buildHelp(const QFont &heading, const QFont &body, const QFont &small,
                   body, kInk),
         nullptr);
     row(S("مجلد البيانات", "Data folder"), pathLabel(dataFolder), nullptr);
+    // A shop that answered "no" to the older folder is told where it still is,
+    // so the answer can be changed by a person later instead of being lost.
+    {
+        const QString legacy = dawak::legacyDataFolder();
+        if (!legacy.isEmpty()
+            && QFileInfo(legacy).absoluteFilePath() != QFileInfo(dataFolder).absoluteFilePath()) {
+            row(S("بيانات سابقة", "Earlier data"),
+                makeLabel(S("في مجلد آخر لم يُفتح: ", "In another folder, not opened: ")
+                              + ltrIsolate(QFileInfo(legacy).absoluteFilePath()),
+                          small, kMuted),
+                nullptr);
+        }
+    }
     row(S("ملف السجل", "The program's log"), pathLabel(logFile), nullptr);
     row(S("خدمة البيانات", "Data service"),
         makeLabel(handshake.ok ? S("متصلة", "connected") : S("غير متصلة", "not connected"),
@@ -16368,6 +16425,233 @@ public:
     bool isEmpty() const override { return false; }
 };
 
+// An older AppImage kept the shop's data in its own folder, and the installed
+// program opens a different one. Opening the wrong one looks like a shop that
+// lost its records, so this asks - once - and only ever opens the older folder
+// when the shop says yes. The path is on the question, so the answer is about a
+// place and not about a word.
+bool askAboutLegacyFolder(const QString &legacy, const QString &chosen)
+{
+    QWidget window;
+    window.setWindowTitle(S("بيانات صيدلية سابقة", "A shop's data from before"));
+    window.setStyleSheet(QStringLiteral("background: #FFFFFF;"));
+    window.setLayoutDirection(g_lang == Lang::Arabic ? Qt::RightToLeft : Qt::LeftToRight);
+    const QFont body = window.font();
+    auto *layout = new QVBoxLayout;
+    layout->setContentsMargins(28, 24, 28, 20);
+    layout->setSpacing(12);
+
+    auto *heading = new QLabel(S("وُجدت بيانات صيدلية في مجلد آخر",
+                                 "A shop's data was found in another folder"));
+    QFont headingFont = body;
+    headingFont.setPointSizeF(body.pointSizeF() + 4);
+    headingFont.setBold(true);
+    heading->setFont(headingFont);
+    heading->setStyleSheet(QStringLiteral("color: #0B1F1C; background: transparent;"));
+    heading->setWordWrap(true);
+    layout->addWidget(heading);
+
+    auto *explain = new QLabel(
+        S("نسخة البرنامج السابقة كانت تحفظ البيانات في المجلد التالي، وفيه صيدلية مسجّلة. "
+          "هل تفتح تلك الصيدلية؟ إن قلت لا يبقى المجلد كما هو ولا يُحذف منه شيء، ويعمل "
+          "البرنامج في مجلد جديد.",
+          "An earlier copy of the program kept its data in the folder below, and there is a "
+          "shop in it. Open that shop? If you say no, the folder is left exactly as it is and "
+          "nothing is deleted from it, and the program works in a new folder."));
+    explain->setFont(body);
+    explain->setStyleSheet(QStringLiteral("color: #24352F; background: transparent;"));
+    explain->setWordWrap(true);
+    layout->addWidget(explain);
+
+    auto *oldPath = new QLabel(ltrIsolate(QFileInfo(legacy).absoluteFilePath()));
+    oldPath->setFont(body);
+    oldPath->setStyleSheet(QStringLiteral("color: #0B1F1C; background: #F3F5F4;"
+                                          " border: 1px solid #E1E7E5; border-radius: 8px;"
+                                          " padding: 8px;"));
+    oldPath->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    oldPath->setWordWrap(true);
+    layout->addWidget(oldPath);
+
+    auto *newPath = new QLabel(S("والمجلد الجديد الذي يعمل فيه البرنامج: ",
+                                 "The new folder the program would use: ")
+                               + ltrIsolate(QFileInfo(chosen).absoluteFilePath()));
+    newPath->setFont(body);
+    newPath->setStyleSheet(QStringLiteral("color: #6B7C77; background: transparent;"));
+    newPath->setWordWrap(true);
+    layout->addWidget(newPath);
+
+    auto *buttons = new QHBoxLayout;
+    auto *keepNew = new QPushButton(S("لا، ابدأ بمجلد جديد", "No, start with a new folder"));
+    keepNew->setFont(body);
+    keepNew->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #FFFFFF; color: #003032; border: 1px solid #E1E7E5;"
+        " border-radius: 8px; padding: 0 16px; min-height: 34px; }"));
+    auto *openOld = new QPushButton(S("نعم، افتح تلك الصيدلية", "Yes, open that shop"));
+    openOld->setFont(body);
+    openOld->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #D7F172; color: #003032; border: 1px solid #D7F172;"
+        " border-radius: 8px; padding: 0 18px; min-height: 34px; font-weight: bold; }"));
+    buttons->addWidget(keepNew, 0);
+    buttons->addStretch(1);
+    buttons->addWidget(openOld, 0);
+    layout->addLayout(buttons);
+    window.setLayout(layout);
+    window.resize(640, window.sizeHint().height());
+    if (QScreen *screen = QGuiApplication::primaryScreen()) {
+        const QRect available = screen->availableGeometry();
+        window.move(available.center() - QPoint(window.width() / 2, window.height() / 2));
+    }
+    bool openTheOldOne = false;
+    QEventLoop wait;
+    QObject::connect(openOld, &QPushButton::clicked, &window, [&]() {
+        openTheOldOne = true;
+        wait.quit();
+    });
+    QObject::connect(keepNew, &QPushButton::clicked, &window, [&]() { wait.quit(); });
+    QObject::connect(&window, &QWidget::destroyed, &wait, &QEventLoop::quit);
+    window.show();
+    wait.exec();
+    window.close();
+    return openTheOldOne;
+}
+
+// Why the shop's data did not open, said on a screen.
+//
+// When the data service will not start, the window used to open on a page of
+// dashes: the shop saw an empty program with no money in it and no way to tell
+// a damaged database from a folder it is not allowed to write in. Those need
+// different answers, and one of them - deleting the database - loses the day.
+// So the reason the service left behind is put on the screen before anything
+// else, with the folder's path on it and one button that opens that folder.
+void showStartupFailure(const dawak::shared::ServiceFailure &failure, const QString &dataDir)
+{
+    QString title;
+    QString what;
+    QString todo;
+    if (failure.code == QLatin1String("database-unreadable")) {
+        title = S("ملف بيانات الصيدلية لم يُفتح", "The shop's data file did not open");
+        what = S("ملف البيانات تالف، أو ليس ملف قاعدة بيانات. البرنامج لم يقرأ منه ولم يكتب "
+                 "فيه شيئًا.",
+                 "The data file is damaged, or is not a database at all. The program has not read "
+                 "from it or written to it.");
+        todo = S("لا تحذف الملف. أرسله كما هو إلى من يدعمك، ثم استعد أحدث نسخة احتياطية من "
+                 "مجلد النسخ الاحتياطية في المجلد نفسه.",
+                 "Do not delete the file. Send it as it is to whoever supports you, then restore "
+                 "the newest backup from the backups folder inside the same folder.");
+    } else if (failure.code == QLatin1String("folder-unwritable")) {
+        title = S("مجلد البيانات لا يقبل الكتابة", "The data folder cannot be written to");
+        what = S("البرنامج لا يستطيع الكتابة في مجلد بياناته، فلا يستطيع تسجيل بيع ولا قراءة "
+                 "كتالوج.",
+                 "The program cannot write in its data folder, so it cannot record a sale or read "
+                 "the catalogue.");
+        todo = S("تحقق من صلاحيات المجلد ومن المساحة الحرة على القرص، ثم افتح البرنامج من جديد.",
+                 "Check the folder's permissions and the free space on the disk, then open the "
+                 "program again.");
+    } else if (failure.code == QLatin1String("wal-refused")) {
+        title = S("القرص لا يسمح بالكتابة الآمنة", "The disk will not allow safe writing");
+        what = S("القرص أو المجلد لا يسمح بالطريقة التي يحفظ بها البرنامج البيانات، وهي الطريقة "
+                 "التي تحفظ البيع إذا انقطع التيار.",
+                 "The disk or the folder will not allow the way this program saves its data, "
+                 "which is the way that keeps a sale when the power goes off.");
+        todo = S("انقل مجلد البيانات إلى قرص داخلي، أو اسأل من يدعمك عن نوع المجلد.",
+                 "Move the data folder to a disk inside the machine, or ask whoever supports you "
+                 "about the kind of folder it is.");
+    } else {
+        title = S("لم تُفتح بيانات الصيدلية", "The shop's data did not open");
+        what = S("البرنامج لم يستطع فتح بياناته، والسبب غير معروف.",
+                 "The program could not open its data, and the reason is not known.");
+        todo = S("أعد تشغيل البرنامج، فإن تكرر الأمر أرسل هذا المجلد إلى من يدعمك.",
+                 "Restart the program; if it keeps happening, send this folder to whoever "
+                 "supports you.");
+    }
+
+    QWidget window;
+    window.setWindowTitle(title);
+    window.setStyleSheet(QStringLiteral("background: #FFFFFF;"));
+    window.setLayoutDirection(g_lang == Lang::Arabic ? Qt::RightToLeft : Qt::LeftToRight);
+    const QFont body = window.font();
+    auto *layout = new QVBoxLayout;
+    layout->setContentsMargins(28, 24, 28, 20);
+    layout->setSpacing(12);
+
+    auto *heading = new QLabel(title);
+    QFont headingFont = body;
+    headingFont.setPointSizeF(body.pointSizeF() + 4);
+    headingFont.setBold(true);
+    heading->setFont(headingFont);
+    heading->setStyleSheet(QStringLiteral("color: #0B1F1C; background: transparent;"));
+    heading->setWordWrap(true);
+    layout->addWidget(heading);
+
+    for (const QString &line : {what, todo}) {
+        auto *label = new QLabel(line);
+        label->setFont(body);
+        label->setStyleSheet(QStringLiteral("color: #24352F; background: transparent;"));
+        label->setWordWrap(true);
+        layout->addWidget(label);
+    }
+
+    // The folder, in the program's own isolate so a path inside an Arabic
+    // sentence keeps its order.
+    auto *where = new QLabel(ltrIsolate(QFileInfo(dataDir).absoluteFilePath()));
+    where->setFont(body);
+    where->setStyleSheet(QStringLiteral("color: #0B1F1C; background: #F3F5F4;"
+                                        " border: 1px solid #E1E7E5; border-radius: 8px;"
+                                        " padding: 8px;"));
+    where->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    where->setWordWrap(true);
+    layout->addWidget(where);
+
+    if (!failure.detail.isEmpty()) {
+        // The system's own words, labelled as what they are. They are in
+        // English because the system wrote them, and they are the one line
+        // support will ask for - but a shop should not meet an unlabelled
+        // English sentence in an Arabic window and wonder if it is the fault.
+        auto *detail = new QLabel(S("تفاصيل للدعم: ", "For support: ")
+                                  + ltrIsolate(failure.detail));
+        detail->setFont(body);
+        detail->setStyleSheet(QStringLiteral("color: #6B7C77; background: transparent;"));
+        detail->setWordWrap(true);
+        layout->addWidget(detail);
+    }
+
+    auto *buttons = new QHBoxLayout;
+    auto *openFolder = new QPushButton(S("افتح مجلد البيانات", "Open the data folder"));
+    openFolder->setFont(body);
+    openFolder->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #FFFFFF; color: #003032; border: 1px solid #E1E7E5;"
+        " border-radius: 8px; padding: 0 16px; min-height: 34px; }"));
+    QObject::connect(openFolder, &QPushButton::clicked, [dataDir]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dataDir));
+    });
+    auto *carryOn = new QPushButton(S("متابعة", "Continue"));
+    carryOn->setFont(body);
+    carryOn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #D7F172; color: #003032; border: 1px solid #D7F172;"
+        " border-radius: 8px; padding: 0 18px; min-height: 34px; font-weight: bold; }"));
+    QObject::connect(carryOn, &QPushButton::clicked, &window, &QWidget::close);
+    buttons->addWidget(openFolder, 0);
+    buttons->addStretch(1);
+    buttons->addWidget(carryOn, 0);
+    layout->addLayout(buttons);
+    window.setLayout(layout);
+    window.resize(620, window.sizeHint().height());
+    // In the middle of the screen: a window with no parent is placed where the
+    // window manager decides, and a machine with none put it in the corner.
+    if (QScreen *screen = QGuiApplication::primaryScreen()) {
+        const QRect available = screen->availableGeometry();
+        window.move(available.center() - QPoint(window.width() / 2, window.height() / 2));
+    }
+    window.show();
+    // Modal to the program, not to the desktop: the window that follows is the
+    // one the shop works in, and this one has said its piece.
+    QEventLoop wait;
+    QObject::connect(&window, &QWidget::destroyed, &wait, &QEventLoop::quit);
+    QObject::connect(carryOn, &QPushButton::clicked, &wait, &QEventLoop::quit);
+    wait.exec();
+    window.close();
+}
+
 int main(int argc, char *argv[])
 {
     QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
@@ -16458,8 +16742,34 @@ int main(int argc, char *argv[])
     // Not the current directory: a program installed under Program Files is
     // started from anywhere, and the shop's database must not follow the
     // shortcut it was opened from.
-    const QString dataDir =
+    QString dataDir =
         argumentValue(argc, argv, QStringLiteral("--data-dir"), dawak::defaultDataFolder());
+    // A folder named on the command line is the shop's own choice and is not
+    // questioned. Without one, an older AppImage's folder may hold this shop,
+    // and the program asks before opening anything.
+    if (!argumentGiven(argc, argv, QStringLiteral("--data-dir"))) {
+        QSettings answers(QStringLiteral("DAWAK"), QStringLiteral("dawak"));
+        const QString asked = answers.value(QStringLiteral("data/legacy_folder")).toString();
+        const QString said = answers.value(QStringLiteral("data/legacy_answer")).toString();
+        dawak::LegacyFolderAnswer answer = dawak::LegacyFolderAnswer::NotAsked;
+        if (asked == dawak::legacyDataFolder() && said == QLatin1String("open"))
+            answer = dawak::LegacyFolderAnswer::OpenIt;
+        else if (asked == dawak::legacyDataFolder() && said == QLatin1String("keep"))
+            answer = dawak::LegacyFolderAnswer::KeepNew;
+        const dawak::DataFolderDecision decision =
+            dawak::decideDataFolder(dataDir, dawak::legacyDataFolder(), answer);
+        if (decision.ask) {
+            const bool openIt = askAboutLegacyFolder(decision.legacyFolder, decision.folder);
+            answers.setValue(QStringLiteral("data/legacy_folder"), decision.legacyFolder);
+            answers.setValue(QStringLiteral("data/legacy_answer"),
+                             openIt ? QStringLiteral("open") : QStringLiteral("keep"));
+            answers.sync();
+            if (openIt)
+                dataDir = decision.legacyFolder;
+        } else {
+            dataDir = decision.folder;
+        }
+    }
     g_logDir = QFileInfo(dataDir).absoluteFilePath();
     writeStartLine(QStringLiteral("dawak_gui"));
     // The page the program was asked to open, and the page it is showing now.
@@ -16484,6 +16794,12 @@ int main(int argc, char *argv[])
             handshake.detail = startedDataHere
                                    ? QStringLiteral("unavailable (started, no answer)")
                                    : QStringLiteral("unavailable (%1)").arg(startError);
+    }
+    // The service would not start: say why, on a screen, with the folder on it.
+    if (!handshake.ok) {
+        const dawak::shared::ServiceFailure failure = dawak::shared::readServiceFailure(dataDir);
+        if (failure.present)
+            showStartupFailure(failure, dataDir);
     }
     QJsonObject staffContext;
     QString staffContextError;

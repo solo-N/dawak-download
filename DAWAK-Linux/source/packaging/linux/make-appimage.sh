@@ -103,12 +103,19 @@ export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export QT_PLUGIN_PATH="$HERE/usr/plugins"
 export QT_QPA_PLATFORM_PLUGIN_PATH="$HERE/usr/plugins/platforms"
 # The shop's data lives in the user's own folder: the file the program runs from
-# is read-only and is mounted afresh every time it starts.
-if [ -z "${DAWAK_DATA_DIR:-}" ]; then
-  DAWAK_DATA_DIR="$HOME/.local/share/dawak"
+# is read-only and is mounted afresh every time it starts. The folder is not
+# named here any more. It used to be, in lower case, while the installed program
+# names it DAWAK - so the two copies of the same program kept two different
+# shops and an AppImage user who installed the .deb opened an empty one. The
+# program chooses the folder now, both copies choose the same one, and an older
+# folder that still holds a shop is offered on screen rather than guessed at.
+# DAWAK_DATA_DIR still overrides it for anyone who wants the file to sit
+# somewhere of their own choosing.
+if [ -n "${DAWAK_DATA_DIR:-}" ]; then
+  mkdir -p "$DAWAK_DATA_DIR" 2>/dev/null || true
+  exec "$HERE/usr/bin/dawak_gui" --data-dir "$DAWAK_DATA_DIR" "$@"
 fi
-mkdir -p "$DAWAK_DATA_DIR" 2>/dev/null || true
-exec "$HERE/usr/bin/dawak_gui" --data-dir "$DAWAK_DATA_DIR" "$@"
+exec "$HERE/usr/bin/dawak_gui" "$@"
 APPRUN
 chmod +x "$APPDIR/AppRun"
 

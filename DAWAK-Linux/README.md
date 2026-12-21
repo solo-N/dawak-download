@@ -2,54 +2,50 @@
 
 The pharmacy program for a Linux desktop. One file: download it, make it runnable, start it.
 
-## Latest: 0.1.3
+## Latest: 0.1.4
 
 Install the .deb. It is the one that works on a machine where the AppImage will
 not start, and it carries its own Qt so nothing else has to be installed.
 
-- DAWAK-Linux-0.1.3-x86_64.deb
-- 20598550 bytes
-- version 0.1.3, built from source d223483
-- sha256 749604c28afc67a7f9253fb6ce82e27e45bf626661bc3736f784d506890a5f65
+- DAWAK-Linux-0.1.4-x86_64.deb
+- 20605560 bytes
+- version 0.1.4, built from source 1b4a692
+- sha256 6808fe11965418c8035f9510b85218120983c328e1c3a1d9cf96cdfd47839b85
 - needs a 64-bit x86 Linux with glibc 2.34 or newer (Ubuntu 22.04 or newer,
   Debian 12 or newer, Fedora 35 or newer) and a desktop session
 
-    sudo apt install ./DAWAK-Linux-0.1.3-x86_64.deb
+    sudo apt install ./DAWAK-Linux-0.1.4-x86_64.deb
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.3-x86_64.deb
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.4-x86_64.deb
 
 The AppImage is the same program in one file:
 
-- DAWAK-Linux-0.1.3-x86_64.AppImage
-- 26802680 bytes
-- sha256 d6433db5d5913da96cf19a423ffe1016d2dafb8633d54ea09f1b9304b61cee68
-- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.3-x86_64.AppImage --appimage-extract-and-run
+- DAWAK-Linux-0.1.4-x86_64.AppImage
+- 26819064 bytes
+- sha256 be74be922e66f9f4a4f88de1ed3ab259c194d22c83da627bce7a1b612923ce9e
+- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.4-x86_64.AppImage --appimage-extract-and-run
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.3-x86_64.AppImage
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.4-x86_64.AppImage
 
-What 0.1.3 is: the program after a hostile review of its own code, fixed where
-the review found money or trust at risk.
+What 0.1.4 is: the program now asks about data it did not create, and says
+where the day stands.
 
-- The drawer: a card sale is no longer counted as cash in the drawer, and the
-  close shows cash and card side by side, with the card money named as not in
-  the drawer. A figure the records cannot give is refused, not printed as zero.
-- The till posts once. Every money action carries a key, and the data service
-  answers a repeat of the same attempt with the first answer instead of doing
-  the work again: one sale, one return, one receipt number.
-- The window reads a whole answer from the data service, treats a refusal as a
-  refusal rather than a success, and closes its connection every time. A reply
-  that arrives in pieces used to be called unreadable, which told the cashier
-  the sale had not posted when it had.
-- A delivery that goes out and cannot post its sale now says so on the Delivery
-  page, with the order named and the money the day is short.
-- A delivery cannot be sold twice, a status cannot be dragged back over a day
-  that has been closed, and a move made from a screen that has gone stale is
-  refused.
-- Backups are read back and counted against the database before they are offered
-  as backups. The schema and the row that records it land together.
-- Printing on Windows: the spooler's own answers are checked, a wedged driver no
-  longer holds the till, and a blank slip or a malformed bitmap is refused
-  rather than fed through the printer.
+- An earlier shop folder. If a `dawak` folder sits beside the program, the
+  program asks once, on screen and in both languages, naming the full path,
+  whether to open the shop in it. Answering no leaves that folder exactly as it
+  was. The question is remembered, and the Help page has a line that brings it
+  back, so the answer can be changed later.
+- Where the data lives. The AppImage no longer forces a data folder of its own.
+  Unless `DAWAK_DATA_DIR` is set, the program keeps the shop in the user's own
+  folder (`~/.local/share/DAWAK`), the same place the .deb has always used, so
+  the two files open the same shop.
+- A closed day says so. Once the day has been closed on the Finance page, the
+  money cards carry the day-closed marker beside their figures, so a closed day
+  cannot be read as an open one.
+- A medicine that was saved says so, in words, before the form closes.
+- A shop whose data cannot be opened is told why on a screen, in both languages,
+  with the path and the reason, instead of the program stopping with a black
+  window.
 
 **Printing needs the Windows build.** A thermal printer in the shop is reached
 through Windows: its driver, or the Windows print queue. This Linux file shows
@@ -71,7 +67,7 @@ it starts from the applications menu.
 Install it, then start **DAWAK** from the applications menu, or type `dawak` in
 a terminal:
 
-    sudo apt install ./DAWAK-Linux-0.1.3-x86_64.deb
+    sudo apt install ./DAWAK-Linux-0.1.4-x86_64.deb
 
 `apt install` rather than `dpkg -i`, so the system libraries it needs are
 fetched in the same step. It carries its own Qt, so no Qt has to be installed,
@@ -79,10 +75,12 @@ and it needs no FUSE, which is the usual reason an AppImage refuses to start on
 Ubuntu 22.04 and later.
 
 The shop's data is kept in the user's own folder (`~/.local/share/DAWAK`), not
-in the program's folder, so the program can live wherever the system puts it.
+in the program's folder, so the program can live wherever the system puts it,
+and installing a newer version leaves the shop's data where it is.
 
 ## Earlier builds, kept as they were published
 
+- 0.1.3: DAWAK-Linux-0.1.3-x86_64.deb (20598550 bytes, sha256 749604c28afc67a7f9253fb6ce82e27e45bf626661bc3736f784d506890a5f65) and DAWAK-Linux-0.1.3-x86_64.AppImage (26802680 bytes, sha256 d6433db5d5913da96cf19a423ffe1016d2dafb8633d54ea09f1b9304b61cee68), built from d223483
 - 0.1.2: DAWAK-Linux-0.1.2-x86_64.deb (20578558 bytes, sha256 ae1619d07b54c6374e485bae64d196691d7db2e51b2c51672bd2ecba93310b64) and DAWAK-Linux-0.1.2-x86_64.AppImage (26769912 bytes, sha256 78baacf815cedf070e79f9b2f33d71396a1e1e4ec85448409eb7159e6d2a1180), built from f2f7985
 - 0.1.1: DAWAK-Linux-0.1.1-x86_64.AppImage, 26569208 bytes, built from 460648e
 - 0.1.0: DAWAK-Linux-0.1.0-x86_64.AppImage, 26556920 bytes, sha256 1d4d9da49115b383d12d92d6832235d6c081989af2253b023d3a4b9698cf0561
