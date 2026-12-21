@@ -2,69 +2,53 @@
 
 The pharmacy program for a Linux desktop. One file: download it, make it runnable, start it.
 
-## Latest: 0.1.6
+## Latest: 0.1.7
 
 Install the .deb. It is the one that works on a machine where the AppImage will
 not start, and it carries its own Qt so nothing else has to be installed.
 
-- DAWAK-Linux-0.1.6-x86_64.deb
-- 20622512 bytes
-- version 0.1.6, built from source fa6ed86
-- sha256 c55c796167c454fd64ee06c0943924f430d38f16d78d25e41f68e5569d8056ee
+- DAWAK-Linux-0.1.7-x86_64.deb
+- 20626140 bytes
+- version 0.1.7, built from source a564bd1
+- sha256 5f352718badfbb247fe4beadc115bb37aff375f06f3f5d73e6ffc45548984852
 - needs a 64-bit x86 Linux with glibc 2.34 or newer (Ubuntu 22.04 or newer,
   Debian 12 or newer, Fedora 35 or newer) and a desktop session
 
-    sudo apt install ./DAWAK-Linux-0.1.6-x86_64.deb
+    sudo apt install ./DAWAK-Linux-0.1.7-x86_64.deb
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.6-x86_64.deb
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.7-x86_64.deb
 
 The AppImage is the same program in one file:
 
-- DAWAK-Linux-0.1.6-x86_64.AppImage
+- DAWAK-Linux-0.1.7-x86_64.AppImage
 - 26835448 bytes
-- sha256 a0c5e6ef11a3d831a4798075336c6fb59dc3ffb0822743e24acc3df559b1a392
-- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.6-x86_64.AppImage --appimage-extract-and-run
+- sha256 1fdf5cfcb6438d6dfb703adbeeaa750a1813178f5840ca4d26b578e6b093676e
+- on Ubuntu 24.04 and later, start it as ./DAWAK-Linux-0.1.7-x86_64.AppImage --appimage-extract-and-run
 
-Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.6-x86_64.AppImage
+Direct link: https://raw.githubusercontent.com/solo-N/dawak-download/main/DAWAK-Linux/DAWAK-Linux-0.1.7-x86_64.AppImage
 
-What 0.1.6 is: the screens that take money, count it, and close the day were
-gone over looking for the faults that cost a shop money or stock, and the ones
-found are fixed here.
+What 0.1.7 is: the reports page, gone over the same way. Nothing was wrong with
+the figures; what was wrong was what the page said around them.
 
-**A sale that names no payment.** The till used to record cash for a sale that
-arrived with no payment written on it. That is the drawer being asked to hold
-money nobody handed over: the day closes short and nothing explains the
-shortfall. A sale now has to say how it was paid, cash, card, wallet or split;
-one that says nothing is refused, with its own reason, and nothing is posted.
-Cash, card and split are each proved end to end on a scratch database.
+**A total with no name.** Purchases by supplier and stock value at cost printed
+a bare amount at the top of the report, with no word saying what it was. On a
+printout found in a drawer in March, a bare 400.00 on a supplier report reads as
+what he owes the supplier, when it is what he bought from them. Both now say
+what the figure is, the way the sales reports already did.
 
-**The figure you type replaces the one that was there.** In the cash box and the
-other money fields, clicking in the field did not select the old figure, so
-typing added to it: 45.1 came out as 45.1000 and 0.10 as 0.100.10. A click now
-selects the amount, so what the cashier types is what is recorded.
+**A week that was not a week.** The weekly report's window started on a Tuesday
+while its rows are counted from Monday, so a shop with a sale in that first week
+would have printed six days of takings wearing a week's label, with a date under
+it that did not match the window above it. The window now starts on the Monday
+twelve weeks back, so every row is a whole week, and a note says the current
+week holds only what was sold up to today. The monthly report says the same
+about the current month.
 
-**A delivered order, once its sale is posted.** Editing the order afterwards
-changed what the sale said after the money had been counted. The order is now
-held to the sale it posted: the lines that were sold cannot be rewritten under
-it, and a correction goes through a return, where it is visible.
-
-**An empty drawer count.** A count left blank was read as a figure, so the
-close compared the till against a count nobody had entered. It now says the
-count has not been entered and asks for it, instead of printing a difference.
-
-**Voiding a sale a closed day counted.** A closed day is signed off with its
-figures; voiding one of its sales afterwards left the closed day saying one
-thing and the till another. The void is refused with a sentence saying the day
-is closed.
-
-**The close and the Finance page.** Someone who cannot see the shop's money
-could still run the close. The close now needs the same permission as Finance,
-so the two cannot disagree about who may count the day.
-
-**A closed day whose figures differ.** When the signed-off expected figure and
-the live recomputed one differ, the sentence on the screen used to blame only a
-change in how the program counts. It now names both causes it could be: a
-change in how the program counts, or money that moved after the close.
+**A number in front of a singular.** The walk-in line under sales by customer
+said "2 فاتورة". It now counts the way the shop counts: "فاتورة واحدة",
+"فاتورتان", "3 فواتير", "11 فاتورة", and "1 sale", "3 sales" in English. It also
+says nothing at all when there are no walk-in sales, where it used to print a
+line of zero.
 
 The program prints its own version and the source it was built from on the Help
 and support page, so the file he is running can be told from a later one by the
@@ -93,6 +77,7 @@ and installing a newer version leaves the shop's data where it is.
 
 ## Earlier builds, kept as they were published
 
+- 0.1.6: DAWAK-Linux-0.1.6-x86_64.deb (20622512 bytes, sha256 c55c796167c454fd64ee06c0943924f430d38f16d78d25e41f68e5569d8056ee) and DAWAK-Linux-0.1.6-x86_64.AppImage (26835448 bytes, sha256 a0c5e6ef11a3d831a4798075336c6fb59dc3ffb0822743e24acc3df559b1a392), built from fa6ed86
 - 0.1.5: DAWAK-Linux-0.1.5-x86_64.deb (20618986 bytes, sha256 db2e99b1b6b8f5e82fc24ea7087a6a7ec756e9470581831e0daf82e357aa6a00) and DAWAK-Linux-0.1.5-x86_64.AppImage (26835448 bytes, sha256 d505aa45995805899646260d3b89da6491769f00e554f49a7606d8c936d90b02), built from c44910b
 - 0.1.4: DAWAK-Linux-0.1.4-x86_64.deb (20605560 bytes, sha256 6808fe11965418c8035f9510b85218120983c328e1c3a1d9cf96cdfd47839b85) and DAWAK-Linux-0.1.4-x86_64.AppImage (26819064 bytes, sha256 be74be922e66f9f4a4f88de1ed3ab259c194d22c83da627bce7a1b612923ce9e), built from 1b4a692
 - 0.1.3: DAWAK-Linux-0.1.3-x86_64.deb (20598550 bytes, sha256 749604c28afc67a7f9253fb6ce82e27e45bf626661bc3736f784d506890a5f65) and DAWAK-Linux-0.1.3-x86_64.AppImage (26802680 bytes, sha256 d6433db5d5913da96cf19a423ffe1016d2dafb8633d54ea09f1b9304b61cee68), built from d223483

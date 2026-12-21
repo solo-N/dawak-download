@@ -14341,6 +14341,14 @@ ReportView reportView(const QString &key, const QJsonObject &bundle)
         view.notes << S("الصافي = البيع ناقص الملغي والمرتجع. الأيام التي لم يُبع فيها شيء ليست في القائمة.",
                         "Net is the sales less the voids and the returns. Days with no sale are "
                         "not listed.");
+        if (key == QLatin1String("sales_by_week"))
+            view.notes << S("الأسبوع الحالي لم ينتهِ بعد: فيه ما بيع حتى اليوم فقط.",
+                            "The current week is not over: its row holds only what was sold up "
+                            "to today.");
+        if (key == QLatin1String("sales_by_month"))
+            view.notes << S("الشهر الحالي لم ينتهِ بعد: فيه ما بيع حتى اليوم فقط.",
+                            "The current month is not over: its row holds only what was sold up "
+                            "to today.");
         view.notes << S("إجمالي الصافي: ", "Net over the whole window: ")
                           + money(section.value(QStringLiteral("net_piasters")).toInt())
                           + currencyWord();
@@ -14393,10 +14401,14 @@ ReportView reportView(const QString &key, const QJsonObject &bundle)
         const int walkInSales = section.value(QStringLiteral("walk_in_sales")).toInt();
         view.notes << S("من أول فاتورة في قاعدة البيانات، بلا الفواتير الملغاة.",
                         "From the first sale in the database, without the voided ones.");
-        view.notes << S("بيع بلا اسم عميل: ", "Walk-in sales: ") + QString::number(walkInSales)
-                          + S(" فاتورة بإجمالي ", " sales totalling ")
-                          + money(section.value(QStringLiteral("walk_in_piasters")).toInt())
-                          + currencyWord();
+        if (walkInSales > 0)
+            view.notes << (g_lang == Lang::Arabic
+                               ? dawak::shared::arabicCount(walkInSales, "فاتورة واحدة",
+                                                            "فاتورتان", "فواتير", "فاتورة")
+                               : dawak::shared::englishCount(walkInSales, "sale", "sales"))
+                              + S(" بلا اسم عميل بإجمالي ", " with no customer name, totalling ")
+                              + money(section.value(QStringLiteral("walk_in_piasters")).toInt())
+                              + currencyWord();
         view.emptyText = S("لا توجد مبيعات بعد.", "There are no sales yet.");
         return view;
     }
@@ -14408,7 +14420,8 @@ ReportView reportView(const QString &key, const QJsonObject &bundle)
         const int unpricedUnits = section.value(QStringLiteral("unpriced_units")).toInt();
         const int unpricedLots = section.value(QStringLiteral("unpriced_lots")).toInt();
         if (units > 0 && unpricedUnits < units)
-            view.headline = money(atCost) + currencyWord();
+            view.headline = S("القيمة بالتكلفة: ", "Value at cost: ") + money(atCost)
+                            + currencyWord();
         view.columns << S("الوحدات على الرف", "Units on the shelf")
                      << S("قيمتها بالتكلفة", "Their value at cost");
         if (units > 0)
@@ -14541,7 +14554,8 @@ ReportView reportView(const QString &key, const QJsonObject &bundle)
                               money(row.value(QStringLiteral("total_piasters")).toInt()),
                               last.isEmpty() ? S("—", "—") : last});
         }
-        view.headline = money(section.value(QStringLiteral("total_piasters")).toInt())
+        view.headline = S("إجمالي المشتريات: ", "Purchases in total: ")
+                        + money(section.value(QStringLiteral("total_piasters")).toInt())
                         + currencyWord();
         const int drafts = section.value(QStringLiteral("draft_count")).toInt();
         if (drafts > 0)

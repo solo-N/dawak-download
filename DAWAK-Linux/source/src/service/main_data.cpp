@@ -4097,11 +4097,16 @@ QJsonObject reportsBundle(QSqlDatabase &db, const QString &day, QString *error)
 
         // Weeks and months need a longer window than the day list, so they read
         // their own days rather than cutting the same thirty.
+        // Twelve whole weeks: the window starts on the Monday the rows are
+        // keyed by, so the first row is not six days of takings wearing a
+        // week's label, and the window above the table names the same date as
+        // the first row.
+        const QDate weeksFrom = today.addDays(-(today.dayOfWeek() - 1)).addDays(-77);
         QMap<QString, ReportDay> weeks;
-        readDays(iso(today.addDays(-83)), day, &weeks);
+        readDays(iso(weeksFrom), day, &weeks);
         const auto byWeek = rolled(weeks, weekKey);
         QJsonObject weekSection;
-        weekSection.insert(QStringLiteral("from"), iso(today.addDays(-83)));
+        weekSection.insert(QStringLiteral("from"), iso(weeksFrom));
         weekSection.insert(QStringLiteral("to"), day);
         weekSection.insert(QStringLiteral("rows"), byWeek.first);
         weekSection.insert(QStringLiteral("net_piasters"), byWeek.second);

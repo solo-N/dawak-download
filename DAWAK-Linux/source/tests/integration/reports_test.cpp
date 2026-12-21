@@ -293,6 +293,30 @@ int main(int argc, char *argv[])
           "with nothing voided and nothing returned",
           QString::number(dayRow.value(QStringLiteral("net_piasters")).toInt()));
 
+    // The weekly rows are keyed by the Monday of their week, so the window has
+    // to start on a Monday too: a window that starts on any other day prints
+    // the first week short while calling it a week, and the date above the
+    // table does not match the first row's date.
+    {
+        const QJsonObject weekSection = afterSale.value(QStringLiteral("sales_by_week")).toObject();
+        const QString weekFrom = weekSection.value(QStringLiteral("from")).toString();
+        const QDate fromDate = QDate::fromString(weekFrom, Qt::ISODate);
+        const QDate today = QDate::currentDate();
+        const QDate mondayTwelveWeeksBack =
+            today.addDays(-(today.dayOfWeek() - 1)).addDays(-77);
+        check(fromDate == mondayTwelveWeeksBack,
+              "the weekly window starts on the Monday twelve weeks back, so its first row is a "
+              "whole week",
+              weekFrom);
+        const QJsonArray weekRows = weekSection.value(QStringLiteral("rows")).toArray();
+        for (const QJsonValue &value : weekRows) {
+            const QString label = value.toObject().value(QStringLiteral("label")).toString();
+            const QDate labelDate = QDate::fromString(label, Qt::ISODate);
+            check(labelDate.isValid() && labelDate.dayOfWeek() == 1 && labelDate >= fromDate,
+                  "and every weekly row is dated a Monday inside the window", label);
+        }
+    }
+
     const QJsonObject bestUnits = firstRow(afterSale, QStringLiteral("top_by_quantity"));
     check(bestUnits.value(QStringLiteral("name_ar")).toString() == QStringLiteral("بانادول"),
           "the best seller by units is the medicine that was sold",
