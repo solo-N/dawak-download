@@ -11764,6 +11764,58 @@ QWidget *buildProducts(const QFont &heading, const QFont &body, const QFont &sma
                              S("سعرها في الملف يختلف عن سعرك",
                                "Their price in the file differs from yours"),
                              preview.value(QStringLiteral("price_changes")).toInt()));
+                         // Named, not counted: "one price differs" sends him
+                         // hunting through a thousand rows for the one the file
+                         // disagrees about. Each line says which medicine, what
+                         // he charges and what the file says, so he can decide
+                         // before he presses Import. Four is what fits without
+                         // pushing the buttons off a 768-pixel screen.
+                         {
+                             const QJsonArray priceRows =
+                                 preview.value(QStringLiteral("price_change_rows")).toArray();
+                             int shown = 0;
+                             for (const QJsonValue &rowValue : priceRows) {
+                                 if (shown == 3)
+                                     break;
+                                 const QJsonObject row = rowValue.toObject();
+                                 const QString yours =
+                                     row.value(QStringLiteral("yours_known")).toBool()
+                                         ? moneyText(row.value(QStringLiteral("yours")).toInt())
+                                         : S("غير مسجّل", "not recorded");
+                                 const QString theirs =
+                                     row.value(QStringLiteral("file_known")).toBool()
+                                         ? moneyText(row.value(QStringLiteral("file")).toInt())
+                                         : S("بلا سعر", "no price");
+                                 // The name on its own line, the two prices
+                                 // under it: one line holding an Arabic name
+                                 // and an English sentence puts the colon and
+                                 // the number on the wrong sides of each other.
+                                 dl->addWidget(makeLabel(
+                                     QStringLiteral("· ")
+                                         + isolateRuns(
+                                             row.value(QStringLiteral("name")).toString()),
+                                     small, kInk));
+                                 dl->addWidget(makeLabel(
+                                     S("سعرك %1، في الملف %2", "yours %1, in the file %2")
+                                         .arg(yours, theirs),
+                                     small, kMuted));
+                                 ++shown;
+                             }
+                             const int hidden = priceRows.size() - shown;
+                             if (hidden > 0) {
+                                 const QString more =
+                                     g_lang == Lang::Arabic
+                                         ? S("و%1", "and %1 more")
+                                               .arg(dawak::shared::arabicCount(
+                                                   hidden, "دواء آخر", "دواءان آخران",
+                                                   "أدوية أخرى", "دواءًا آخر"))
+                                         : S("و%1", "and %1 more")
+                                               .arg(dawak::shared::englishCount(
+                                                   hidden, "more medicine", "more medicines"));
+                                 dl->addWidget(makeLabel(QStringLiteral("· ") + more, small,
+                                                         kMuted));
+                             }
+                         }
                          // A duplicated line and a barcode the shop already has
                          // are faults in the file, not rows to retype: named
                          // here so they can be fixed in the export and the file

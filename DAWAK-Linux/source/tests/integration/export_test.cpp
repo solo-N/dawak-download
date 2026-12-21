@@ -20,6 +20,7 @@
 #include <QDate>
 #include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QProcess>
@@ -315,6 +316,10 @@ int main(int argc, char *argv[])
         out << "NEW-1,مكرر,Dup,500,,1\n";
         out << "NEW-2,باراسيتامول 500,Paracetamol 500,9900,6221000000011,1\n";
         out << "NEW-3,دواء ثالث,Third,1200,,1\n";
+        // The medicine saved a moment ago, in the file at a different price:
+        // the row the preview has to name, because the shop keeps its own.
+        out << written.value(QStringLiteral("medicine_id")).toString()
+            << ",باراسيتامول 500,Paracetamol 500,9900,6221000000011,1\n";
         list.close();
 
         QJsonObject listExtra;
@@ -327,11 +332,34 @@ int main(int argc, char *argv[])
         check(previewed.value(QStringLiteral("barcode_taken")).toInt() == 1,
               "so is a barcode another medicine already has",
               QString::number(previewed.value(QStringLiteral("barcode_taken")).toInt()));
+        // The count of price differences is not enough to act on: the preview
+        // names the medicine and both prices, or the pharmacist has to hunt
+        // through the file for the row it means.
+        const QJsonArray priceRows =
+            previewed.value(QStringLiteral("price_change_rows")).toArray();
+        check(priceRows.size() == previewed.value(QStringLiteral("price_changes")).toInt(),
+              "the named price differences are as many as the count says",
+              QStringLiteral("%1 rows, count %2")
+                  .arg(priceRows.size())
+                  .arg(previewed.value(QStringLiteral("price_changes")).toInt()));
+        const QJsonObject firstPrice = priceRows.isEmpty() ? QJsonObject() : priceRows.at(0).toObject();
+        // The name is the file's own, in whichever script it carries; what the
+        // test holds is that the row is named at all and named with the
+        // medicine's number, not the encoding of the CSV the test just wrote.
+        const QString named = firstPrice.value(QStringLiteral("name")).toString();
+        check(!named.isEmpty() && named.endsWith(QStringLiteral("500")),
+              "the row names the medicine the file disagrees about", named);
+        check(firstPrice.value(QStringLiteral("yours")).toInt() == 4500
+                  && firstPrice.value(QStringLiteral("file")).toInt() == 9900,
+              "and carries both prices: his 45.00 and the file's 99.00",
+              QStringLiteral("yours %1, file %2")
+                  .arg(firstPrice.value(QStringLiteral("yours")).toInt())
+                  .arg(firstPrice.value(QStringLiteral("file")).toInt()));
 
         const QJsonObject imported =
             exchange(dataDir, token, QStringLiteral("catalogue_import"), listExtra, &error);
-        check(imported.value(QStringLiteral("imported")).toInt() == 2,
-              "two rows land and the two faults are left out",
+        check(imported.value(QStringLiteral("imported")).toInt() == 3,
+              "two new rows and the correction land, and the two faults are left out",
               QString::number(imported.value(QStringLiteral("imported")).toInt()));
         check(imported.value(QStringLiteral("new")).toInt()
                   == previewed.value(QStringLiteral("new")).toInt(),

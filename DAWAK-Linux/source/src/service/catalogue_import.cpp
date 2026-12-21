@@ -257,8 +257,17 @@ ImportStats importCatalogueCsv(const QString &path, QSqlDatabase &db, bool write
         // shelf whose price is not the price in the file.
         if (exists) {
             ++stats.existingRows;
-            if (priceKnown ? (!hisPriceKnown || hisPrice != price) : hisPriceKnown)
+            if (priceKnown ? (!hisPriceKnown || hisPrice != price) : hisPriceKnown) {
                 ++stats.priceWouldChange;
+                ImportStats::PriceChange change;
+                change.name = nameAr.trimmed().isEmpty() ? value(nameEnAt).trimmed()
+                                                         : nameAr.trimmed();
+                change.yours = hisPrice;
+                change.yoursKnown = hisPriceKnown;
+                change.file = price;
+                change.fileKnown = priceKnown;
+                stats.priceChanges.append(change);
+            }
         } else {
             ++stats.newRows;
         }

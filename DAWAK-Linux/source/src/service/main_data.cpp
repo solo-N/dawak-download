@@ -7389,6 +7389,21 @@ private:
             reply.insert(QStringLiteral("existing"), stats.existingRows);
             reply.insert(QStringLiteral("without_price"), stats.withoutPrice);
             reply.insert(QStringLiteral("price_changes"), stats.priceWouldChange);
+            {
+                // The rows behind that count, so the preview can name the
+                // medicine and the two prices instead of a number to hunt for.
+                QJsonArray changes;
+                for (const dawak::service::ImportStats::PriceChange &change : stats.priceChanges) {
+                    QJsonObject one;
+                    one.insert(QStringLiteral("name"), change.name);
+                    one.insert(QStringLiteral("yours"), change.yours);
+                    one.insert(QStringLiteral("yours_known"), change.yoursKnown);
+                    one.insert(QStringLiteral("file"), change.file);
+                    one.insert(QStringLiteral("file_known"), change.fileKnown);
+                    changes.append(one);
+                }
+                reply.insert(QStringLiteral("price_change_rows"), changes);
+            }
             reply.insert(QStringLiteral("rejected"), stats.rejected);
             reply.insert(QStringLiteral("inactive"), stats.rejectedInactive);
             reply.insert(QStringLiteral("imported"), stats.imported);

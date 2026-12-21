@@ -12,6 +12,7 @@
 #include <QSqlDatabase>
 #include <QString>
 #include <QStringList>
+#include <QVector>
 
 namespace dawak::service {
 
@@ -45,6 +46,18 @@ struct ImportStats
     int newRows = 0;
     int existingRows = 0;
     int priceWouldChange = 0;
+    // The rows behind that count, named. A preview that says "1 price differs"
+    // without saying which medicine, and by how much, is a warning a pharmacist
+    // cannot act on: he has to hunt through the file to find the row it means.
+    struct PriceChange
+    {
+        QString name;
+        int yours = 0;
+        bool yoursKnown = false;
+        int file = 0;
+        bool fileKnown = false;
+    };
+    QVector<PriceChange> priceChanges;
     QStringList sampleRejections; // the first few, with line numbers
     qint64 elapsedMs = 0;
 };
